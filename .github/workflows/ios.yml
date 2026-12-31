@@ -28,7 +28,10 @@ jobs:
           package-manager-cache: false
       - name: Test core and build for simulator
         id: build
-        run: sh Scripts/verify-mac.sh
+        run: |
+          node Scripts/check.mjs
+          node Scripts/catalog-scale.mjs
+          sh Scripts/verify-mac.sh
       - name: Build isolated SMB fixture server
         id: fixtures
         run: GOBIN="$RUNNER_TEMP/sceneo-tools" GOTOOLCHAIN=go1.27.5 go install github.com/PlakarKorp/go-smb/cmd/smbserver@v1.1.0

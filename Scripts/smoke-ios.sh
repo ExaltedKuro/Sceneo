@@ -38,7 +38,11 @@ sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   kill -0 "$pid"
   [[ -f "$report" && "$report" -nt "$app/contrast.mp4" ]] || { echo "No fresh simulator report"; exit 1; }
   echo "$family media check: $(cat "$report")"
-  grep -qx PASS "$report"
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    grep -Fxq 'PASS HTTP HTTPS WebDAV SMB' "$report"
+  else
+    grep -Fxq 'LOCAL ONLY' "$report"
+  fi
   xcrun simctl terminate "$device" "$bundle"
   xcrun simctl shutdown "$device"
 done

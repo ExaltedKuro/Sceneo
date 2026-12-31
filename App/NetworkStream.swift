@@ -166,6 +166,7 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     private let source: URL
     private let revision: String?
     private var jobs = [ObjectIdentifier: Task<Void, Never>]()
+    private var recent: (range: Range<Int64>, bytes: Data)?
 
     fileprivate init(connection: NetworkConnection, url: URL, length: Int64, revision: String?) {
         self.connection = connection
@@ -184,11 +185,26 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
         return media
     }
 
-    func read(_ range: Range<Int64>) async throws -> Data {
-        guard range.upperBound <= length else { throw NetworkProblem.response }
-        let (data, size, _) = try await connection.fetch(source, range: range, revision: revision)
-        guard size == 0 || size == length else { throw NetworkProblem.changed }
-        return data
+    @MainActor func read(_ range: Range<Int64>) async throws -> Data {
+        guard range.lowerBound >= 0, !range.isEmpty, range.upperBound <= length else { throw NetworkProblem.response }
+        try Task.checkCancellation()
+        if let recent, recent.range.lowerBound <= range.lowerBound, recent.range.upperBound >= range.upperBound {
+            let start = Int(range.lowerBound - recent.range.lowerBound)
+            return recent.bytes.subdata(in: start..<(start + range.count))
+        }
+        for attempt in 0...2 {
+            do {
+                let (data, size, _) = try await connection.fetch(source, range: range, revision: revision)
+                try Task.checkCancellation()
+                guard size == 0 || size == length else { throw NetworkProblem.changed }
+                recent = (range, data)
+                return data
+            } catch let error as URLError where attempt < 2 &&
+                [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains(error.code) {
+                try await Task.sleep(for: .milliseconds((250 << attempt) + Int.random(in: 0...100)))
+            }
+        }
+        throw NetworkProblem.connection
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
@@ -232,5 +248,6 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     func cancel() {
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
+        recent = nil
     }
 }

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 const file = readFileSync('TestMedia/playback.mp4')
 const dir = process.argv[2]
 const password = process.env.SCENEO_FIXTURE_PASSWORD
-if (!password) throw new Error('Missing ephemeral fixture password')
+if (!password && dir !== '--demo') throw new Error('Missing ephemeral fixture password')
 const auth = 'Basic '+Buffer.from('viewer:'+password).toString('base64')
 const dav = '/dav/'
 const media = '/dav/Test%20video.mp4'
@@ -38,7 +38,10 @@ function handle(req,res) {
 
 const server = createServer(handle)
 await new Promise(resolve=>server.listen(18781,'127.0.0.1',resolve))
-if(dir === '--check') {
+if(dir === '--demo') {
+  console.log('On this Mac’s iOS simulator, open Network and enter http://127.0.0.1:18781/movie.mp4')
+  console.log('Enable local HTTP, tap Stream video, and stop this server with Ctrl+C when done.')
+} else if(dir === '--check') {
   try {
     const root='http://127.0.0.1:18781'
     const get = (path,headers={})=>fetch(root+path,{headers,redirect:'manual'})

@@ -4,7 +4,8 @@ import AVFoundation
 
 @MainActor enum NetworkCheck {
     static func run() async -> String {
-        guard let password = ProcessInfo.processInfo.environment["SCENEO_FIXTURE_PASSWORD"] else { return "PASS" }
+        guard let password = ProcessInfo.processInfo.environment["SCENEO_FIXTURE_PASSWORD"],
+              !password.isEmpty else { return "LOCAL ONLY" }
         guard let fixture = Bundle.main.url(forResource: "playback", withExtension: "mp4"),
               let reference = try? Data(contentsOf: fixture) else { return "Missing network fixture" }
         let http = "http://127.0.0.1:18781"
@@ -27,6 +28,7 @@ import AVFoundation
                 return "WebDAV allowed anonymous access"
             } catch NetworkProblem.permission {}
             var errors = [String]()
+            var verified = [String]()
             for (name, kind, address) in [
                 ("HTTP", SourceKind.direct, http + "/movie.mp4"),
                 ("HTTPS", .direct, https + "/movie.mp4"),
@@ -38,7 +40,7 @@ import AVFoundation
                     let auth = kind != .direct
                     let server = try NetworkConnection(address: address, kind: kind, user: auth ? "viewer" : "",
                         password: auth ? password : "", allowHTTP: true)
-                    try await server.connect(encrypted: false)
+                    try await server.connect()
                     var url = server.root
                     if kind != .direct {
                         stage = name + " list"
@@ -81,13 +83,19 @@ import AVFoundation
                             break
                         }
                     }
-                    if !decoded { errors.append(name + " decode") }
+                    guard decoded else { errors.append(name + " decode"); continue }
+                    player.pauseForDisconnect()
+                    guard let checkpoint = memory.movies.first?.position, checkpoint >= 6 else {
+                        errors.append(name + " network progress")
+                        continue
+                    }
+                    verified.append(name)
                 } catch {
                     let problem = error as NSError
                     errors.append("\(stage) \(problem.domain) \(problem.code)")
                 }
             }
-            return errors.isEmpty ? "PASS" : errors.joined(separator: " / ")
+            return errors.isEmpty ? "PASS " + verified.joined(separator: " ") : errors.joined(separator: " / ")
         } catch {
             let problem = error as NSError
             return "\(stage) \(problem.domain) \(problem.code)"

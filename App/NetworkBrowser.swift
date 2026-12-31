@@ -78,6 +78,9 @@ struct NetworkBrowser: View {
                     Section {
                         Button(kind == .direct ? "Stream video" : "Connect") { connect() }
                             .disabled(address.isEmpty)
+                        if !ids.isEmpty {
+                            Button("Clear network session", role: .destructive) { reset() }
+                        }
                     } footer: {
                         Text("Connection details, network bookmarks, subtitles and progress stay in memory until you disconnect or close this window.")
                     }

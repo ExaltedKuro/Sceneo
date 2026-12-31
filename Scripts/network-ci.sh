@@ -19,7 +19,7 @@ cp TestMedia/playback.mp4 "$fixtures/videos/movie.mp4"
 node Scripts/network-fixture.mjs "$fixtures" &
 webpid=$!
 SMBSERVER_PASSWORD="$SCENEO_FIXTURE_PASSWORD" "$RUNNER_TEMP/sceneo-tools/smbserver" \
-  -listen 127.0.0.1:18783 -user viewer -share "videos=$fixtures/videos,ro,noacl" > "$fixtures/smb.log" 2>&1 &
+  -listen 127.0.0.1:18783 -user viewer -share "videos=$fixtures/videos,ro,noacl,encrypt" > "$fixtures/smb.log" 2>&1 &
 smbpid=$!
 trap 'kill "$webpid" "$smbpid" 2>/dev/null || true' EXIT
 for i in {1..30}; do
