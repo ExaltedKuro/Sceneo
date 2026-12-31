@@ -1,0 +1,24 @@
+name: Sceneo iOS
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/ios-*']
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test core and build for simulator
+        run: sh Scripts/verify-mac.sh
+      - name: Launch on iPhone and iPad
+        run: bash Scripts/smoke-ios.sh

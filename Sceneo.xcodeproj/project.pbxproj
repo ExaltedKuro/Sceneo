@@ -1,0 +1,57 @@
+// !$*UTF8*$!
+{
+archiveVersion = 1;
+classes = {};
+objectVersion = 56;
+objects = {
+AAAAAAAAAAAAAAAAAAAAAA14 = { isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "Signal/SceneoSignal.c"; sourceTree = "<group>"; };
+AAAAAAAAAAAAAAAAAAAAAA24 = { isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA14; };
+AAAAAAAAAAAAAAAAAAAAAA10 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/Sceneo.swift"; sourceTree = "<group>"; };
+AAAAAAAAAAAAAAAAAAAAAA20 = { isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA10; };
+AAAAAAAAAAAAAAAAAAAAAA11 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/Playback.swift"; sourceTree = "<group>"; };
+AAAAAAAAAAAAAAAAAAAAAA21 = { isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA11; };
+AAAAAAAAAAAAAAAAAAAAAA12 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/Catalog.swift"; sourceTree = "<group>"; };
+AAAAAAAAAAAAAAAAAAAAAA22 = { isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA12; };
+AAAAAAAAAAAAAAAAAAAAAA13 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/Scene.swift"; sourceTree = "<group>"; };
+AAAAAAAAAAAAAAAAAAAAAA23 = { isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA13; };
+AAAAAAAAAAAAAAAAAAAAAAA1 = { isa = PBXProject; buildConfigurationList = AAAAAAAAAAAAAAAAAAAAAA32; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = AAAAAAAAAAAAAAAAAAAAAAA2; productRefGroup = AAAAAAAAAAAAAAAAAAAAAAA3; projectDirPath = ""; projectRoot = ""; targets = (AAAAAAAAAAAAAAAAAAAAAAA5); };
+AAAAAAAAAAAAAAAAAAAAAAA2 = { isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAA14, AAAAAAAAAAAAAAAAAAAAAA10, AAAAAAAAAAAAAAAAAAAAAA11, AAAAAAAAAAAAAAAAAAAAAA12, AAAAAAAAAAAAAAAAAAAAAA13, AAAAAAAAAAAAAAAAAAAAAAA3); sourceTree = "<group>"; };
+AAAAAAAAAAAAAAAAAAAAAAA3 = { isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAAA4); name = Products; sourceTree = "<group>"; };
+AAAAAAAAAAAAAAAAAAAAAAA4 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Sceneo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+AAAAAAAAAAAAAAAAAAAAAAA5 = { isa = PBXNativeTarget; buildConfigurationList = AAAAAAAAAAAAAAAAAAAAAA42; buildPhases = (AAAAAAAAAAAAAAAAAAAAAAA6, AAAAAAAAAAAAAAAAAAAAAAA7, AAAAAAAAAAAAAAAAAAAAAAA8); buildRules = (); dependencies = (); name = Sceneo; productName = Sceneo; productReference = AAAAAAAAAAAAAAAAAAAAAAA4; productType = "com.apple.product-type.application"; };
+AAAAAAAAAAAAAAAAAAAAAAA6 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AAAAAAAAAAAAAAAAAAAAAA24, AAAAAAAAAAAAAAAAAAAAAA20, AAAAAAAAAAAAAAAAAAAAAA21, AAAAAAAAAAAAAAAAAAAAAA22, AAAAAAAAAAAAAAAAAAAAAA23); runOnlyForDeploymentPostprocessing = 0; };
+AAAAAAAAAAAAAAAAAAAAAAA7 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+AAAAAAAAAAAAAAAAAAAAAAA8 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+AAAAAAAAAAAAAAAAAAAAAA30 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
+AAAAAAAAAAAAAAAAAAAAAA31 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
+AAAAAAAAAAAAAAAAAAAAAA32 = { isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA30, AAAAAAAAAAAAAAAAAAAAAA31); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+AAAAAAAAAAAAAAAAAAAAAA40 = { isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic;
+SWIFT_OBJC_BRIDGING_HEADER = "Signal/include/SceneoSignal.h";
+HEADER_SEARCH_PATHS = "$(SRCROOT)/Signal/include";
+GENERATE_INFOPLIST_FILE = YES;
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+PRODUCT_BUNDLE_IDENTIFIER = local.sceneo.development;
+PRODUCT_NAME = Sceneo;
+TARGETED_DEVICE_FAMILY = "1,2";
+MARKETING_VERSION = 0.1;
+CURRENT_PROJECT_VERSION = 1; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
+AAAAAAAAAAAAAAAAAAAAAA41 = { isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic;
+SWIFT_OBJC_BRIDGING_HEADER = "Signal/include/SceneoSignal.h";
+HEADER_SEARCH_PATHS = "$(SRCROOT)/Signal/include";
+GENERATE_INFOPLIST_FILE = YES;
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+PRODUCT_BUNDLE_IDENTIFIER = local.sceneo.development;
+PRODUCT_NAME = Sceneo;
+TARGETED_DEVICE_FAMILY = "1,2";
+MARKETING_VERSION = 0.1;
+CURRENT_PROJECT_VERSION = 1; SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
+AAAAAAAAAAAAAAAAAAAAAA42 = { isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA40, AAAAAAAAAAAAAAAAAAAAAA41); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+};
+rootObject = AAAAAAAAAAAAAAAAAAAAAAA1;
+}

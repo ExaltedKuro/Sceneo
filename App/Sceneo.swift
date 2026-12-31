@@ -1,0 +1,336 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor final class Library: ObservableObject {
+    @Published var movies = [Movie]()
+    @Published var error: String?
+    @Published var importing = false
+    private(set) var catalog: Catalog?
+    private let folder = URL.applicationSupportDirectory.appending(path: "Sceneo")
+
+    init() {
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let db = try Catalog(path: folder.appending(path: "library.sqlite").path)
+            movies = try db.list()
+            catalog = db
+        } catch { self.error = "Unable to open the library. Check available storage and restart Sceneo." }
+    }
+
+    func url(_ movie: Movie) -> URL { folder.appending(path: movie.id) }
+
+    func add(_ source: URL) async {
+        guard let catalog, !importing else { return }
+        importing = true
+        defer { importing = false }
+        let id = UUID().uuidString + "." + source.pathExtension
+        let destination = folder.appending(path: id)
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                let granted = source.startAccessingSecurityScopedResource()
+                defer { if granted { source.stopAccessingSecurityScopedResource() } }
+                var file = destination
+                do {
+                    try FileManager.default.copyItem(at: source, to: file)
+                    var options = URLResourceValues()
+                    options.isExcludedFromBackup = true
+                    try file.setResourceValues(options)
+                } catch {
+                    try? FileManager.default.removeItem(at: file)
+                    throw error
+                }
+            }.value
+            do { try catalog.add(id: id, title: source.deletingPathExtension().lastPathComponent) }
+            catch { try? FileManager.default.removeItem(at: destination); throw error }
+            movies = try catalog.list()
+        } catch { self.error = "Import failed. Check file access and available space." }
+    }
+
+    func save(_ time: Double, _ id: String) {
+        guard let catalog else { return }
+        do {
+            try catalog.save(time, id: id, session: .playback)
+            movies = try catalog.list()
+        } catch { self.error = "Could not save playback progress." }
+    }
+
+    func update(_ action: (Catalog) throws -> Void) {
+        guard let catalog else { return }
+        do {
+            try action(catalog)
+            movies = try catalog.list()
+        } catch { self.error = "Could not update the library." }
+    }
+
+    func favorite(_ movie: Movie) {
+        guard let catalog else { return }
+        do {
+            try catalog.toggle(movie.id)
+            movies = try catalog.list()
+        } catch { self.error = "Could not update favorites." }
+    }
+}
+
+@main struct SceneoApp: App {
+    @StateObject private var library = Library()
+    @StateObject private var preview = Preview()
+    var body: some SwiftUI.Scene {
+        WindowGroup {
+            Root().environmentObject(library).environmentObject(preview).tint(.indigo)
+        }
+    }
+}
+
+enum SectionID: String, CaseIterable, Identifiable {
+    case home = "Home", library = "Library", search = "Search", downloads = "Downloads", settings = "Settings"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .home: return "house"
+        case .library: return "film.stack"
+        case .search: return "magnifyingglass"
+        case .downloads: return "arrow.down.circle"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+struct Root: View {
+    @EnvironmentObject var library: Library
+    @Environment(\.horizontalSizeClass) var width
+    @State private var selection: SectionID? = .home
+    @State private var picker = false
+    @AppStorage("profile") private var profile = AnalysisProfile.automatic.rawValue
+    @AppStorage("previewLength") private var length = 20
+    @State private var query = ""
+    @AppStorage("libraryFilter") private var filter = "All"
+    @AppStorage("alphabetical") private var alphabetical = false
+    @State private var collection = ""
+
+    private var filtered: [Movie] {
+        let result = library.movies.filter { movie in
+            guard collection.isEmpty || movie.collection == collection else { return false }
+            switch filter {
+            case "Watchlist": return movie.queued
+            case "Watched": return movie.watched
+            case "Unwatched": return !movie.watched
+            case "Favorites": return movie.favorite
+            default: return true
+            }
+        }
+        return alphabetical ? result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending } : result
+    }
+
+    private var libraryPage: some View {
+        List {
+            Section {
+                Picker("Show", selection: $filter) {
+                    ForEach(["All", "Watchlist", "Watched", "Unwatched", "Favorites"], id: \.self) { Text($0) }
+                }
+                Picker("Collection", selection: $collection) {
+                    Text("All collections").tag("")
+                    ForEach(Set(library.movies.map(\.collection)).subtracting([""]).sorted(), id: \.self) { Text($0) }
+                }
+                Toggle("Sort by title", isOn: $alphabetical)
+            }
+            Section("\(filtered.count) videos") { rows(filtered) }
+        }
+        .onChange(of: library.movies.map(\.collection)) { _, names in
+            if !names.contains(collection) { collection = "" }
+        }
+    }
+
+    @AppStorage("automatic") private var automatic = true
+    var body: some View {
+        Group {
+            if width == .regular {
+                NavigationSplitView {
+                    List(SectionID.allCases, selection: $selection) { section in
+                        NavigationLink(value: section) { Label(section.rawValue, systemImage: section.icon) }
+                    }.navigationTitle("Sceneo")
+                } detail: { page(selection ?? .home).id(selection) }
+            } else {
+                TabView {
+                    ForEach(SectionID.allCases) { section in
+                        page(section).tabItem { Label(section.rawValue, systemImage: section.icon) }
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $picker, allowedContentTypes: [.movie]) { result in
+            switch result {
+            case .success(let source): Task { await library.add(source) }
+            case .failure: library.error = "Could not open the selected video."
+            }
+        }
+        .alert("Sceneo", isPresented: Binding(get: { library.error != nil },
+            set: { if !$0 { library.error = nil } })) {
+            Button("OK") { library.error = nil }
+        } message: { Text(library.error ?? "") }
+    }
+
+    func page(_ section: SectionID) -> some View {
+        NavigationStack {
+            Group {
+                switch section {
+                case .settings:
+                    Form {
+                        Toggle("Automatic muted previews", isOn: $automatic)
+                        Picker("Preview length", selection: $length) {
+                            ForEach([10, 20, 30, 60], id: \.self) { Text("\($0) seconds").tag($0) }
+                        }
+                        Picker("Scene ranking", selection: $profile) {
+                            ForEach(AnalysisProfile.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+                        }
+                        Text("Scene selection runs on this device. Imported videos are copied into Sceneo and excluded from device backups.")
+                    }
+                case .downloads:
+                    ContentUnavailableView("Downloads unavailable", systemImage: section.icon,
+                        description: Text("Remote sources aren’t connected in this build."))
+                case .search:
+                    let matches = library.movies.filter { movie in
+                        query.split(whereSeparator: { $0.isWhitespace }).allSatisfy { term in
+                            [movie.title, movie.collection, movie.tags].contains { $0.localizedStandardContains(String(term)) }
+                        }
+                    }
+                    List { rows(matches) }.searchable(text: $query, prompt: "Title, collection, or tag")
+                        .overlay { if matches.isEmpty { ContentUnavailableView.search(text: query) } }
+                default:
+                    if library.movies.isEmpty {
+                        ContentUnavailableView {
+                            Label("Your first movie", systemImage: "film.stack")
+                        } description: {
+                            Text("Choose a video from Files. Sceneo will keep a local copy.")
+                        } actions: { importButton.buttonStyle(.borderedProminent) }
+                    } else if section == .library {
+                        libraryPage
+                    } else {
+                        List {
+                            let unfinished = library.movies.filter { $0.position > 0 }
+                            let queued = library.movies.filter(\.queued)
+                            let favorites = library.movies.filter(\.favorite)
+                            if !unfinished.isEmpty { Section("Continue watching") { rows(unfinished) } }
+                            if !queued.isEmpty { Section("Watchlist") { rows(queued) } }
+                            Section("Recently added") { rows(Array(library.movies.prefix(8))) }
+                            if !favorites.isEmpty { Section("Favorites") { rows(favorites) } }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(section == .home ? "Sceneo" : section.rawValue)
+            .toolbar {
+                if section == .home || section == .library {
+                    ToolbarItem(placement: .primaryAction) { importButton }
+                }
+            }
+        }
+    }
+
+    var importButton: some View {
+        Button { picker = true } label: {
+            if library.importing { ProgressView() } else { Label("Import video", systemImage: "plus") }
+        }.disabled(library.importing)
+    }
+
+    func rows(_ movies: [Movie]) -> some View {
+        ForEach(movies) { movie in
+            NavigationLink {
+                Details(id: movie.id)
+            } label: {
+                HStack {
+                    Image(systemName: movie.favorite ? "heart.fill" : "film")
+                        .foregroundStyle(.indigo).font(.title2)
+                    VStack(alignment: .leading) {
+                        Text(movie.title).font(.headline)
+                        if movie.watched { Label("Watched", systemImage: "checkmark.circle").font(.caption) }
+                        if !movie.collection.isEmpty { Text(movie.collection).font(.caption) }
+                        if movie.position > 0 {
+                            Text(Duration.seconds(movie.position).formatted(.time(pattern: .hourMinuteSecond)))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                }.padding(.vertical, 6)
+            }
+        }
+    }
+}
+
+struct Details: View {
+    let id: String
+    @State private var token = UUID()
+    @State private var playing = false
+    @State private var organizing = false
+    @State private var collection = ""
+    @State private var tags = ""
+    @State private var opened = false
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var preview: Preview
+    @Environment(\.scenePhase) var phase
+    @AppStorage("automatic") private var automatic = true
+
+    var body: some View {
+        if let movie = library.movies.first(where: { $0.id == id }) {
+            let url = library.url(movie)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Color.black.aspectRatio(16/9, contentMode: .fit).overlay {
+                        if preview.owner == token, let player = preview.player {
+                            PreviewSurface(player: player).accessibilityLabel("Muted preview")
+                        } else {
+                            Text(preview.owner == token ? preview.message : "Sceneo").foregroundStyle(.white)
+                        }
+                    }.clipShape(RoundedRectangle(cornerRadius: 16))
+                    Text(movie.title).font(.largeTitle.bold())
+                    Button {
+                        preview.stop()
+                        playing = true
+                    } label: {
+                        Label(movie.position > 0 ? "Resume" : "Play", systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).controlSize(.large)
+                    Button {
+                        library.favorite(movie)
+                    } label: {
+                        Label(movie.favorite ? "Remove from favorites" : "Add to favorites",
+                              systemImage: movie.favorite ? "heart.fill" : "heart")
+                    }
+                    Button(movie.queued ? "Remove from watchlist" : "Add to watchlist") {
+                        library.update { try $0.queue(id) }
+                    }
+                    Button(movie.watched ? "Mark unwatched" : "Mark watched and clear progress") {
+                        library.update { try $0.watched(!movie.watched, id: id) }
+                    }
+                    Button("Edit collection and tags") {
+                        collection = movie.collection
+                        tags = movie.tags
+                        organizing = true
+                    }
+                    .alert("Organize video", isPresented: $organizing) {
+                        TextField("Collection", text: $collection)
+                        TextField("Tags", text: $tags)
+                        Button("Save") {
+                            library.update {
+                                try $0.organize(id, collection: collection.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                tags: tags.trimmingCharacters(in: .whitespacesAndNewlines))
+                            }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    }
+                    if preview.owner == token && preview.player != nil {
+                        Button("Stop preview") { preview.stop(token) }
+                    } else {
+                        Button("Preview scene") { preview.start(url, token: token, title: movie.title, catalog: library.catalog) }
+                        Button("Reanalyze video") { preview.start(url, token: token, title: movie.title, catalog: library.catalog, refresh: true) }
+                    }
+                }.padding()
+            }
+            .onAppear {
+                if !opened && automatic && phase == .active { preview.start(url, token: token, title: movie.title, catalog: library.catalog) }
+                opened = true
+            }
+            .onChange(of: phase) { _, value in if value != .active { preview.stop(token) } }
+            .onDisappear { preview.stop(token) }
+            .fullScreenCover(isPresented: $playing) { FullPlayer(movie: movie, url: url) }
+        }
+    }
+}

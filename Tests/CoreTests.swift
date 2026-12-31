@@ -1,0 +1,74 @@
+import XCTest
+@testable import SceneoCore
+
+final class CoreTests: XCTestCase {
+    func testOrganization() throws {
+        let db = try Catalog(path: ":memory:")
+        try db.add(id: "a", title: "Movie")
+        try db.save(23, id: "a", session: .playback)
+        try db.queue("a")
+        try db.organize("a", collection: "Movies", tags: "classic")
+        try db.bookmark("a", at: 23, title: "Second")
+        try db.bookmark("a", at: 10, title: "First")
+        try db.watched(true, id: "a")
+        let movie = try XCTUnwrap(db.list().first)
+        XCTAssertTrue(movie.watched && movie.queued)
+        XCTAssertEqual(movie.position, 0)
+        XCTAssertEqual(movie.tags, "classic")
+        let marks = try db.bookmarks("a")
+        XCTAssertEqual(marks.map(\.seconds), [10, 23])
+        try db.removeBookmark(try XCTUnwrap(marks.first).id, movie: "a")
+        XCTAssertEqual(try db.bookmarks("a").first?.title, "Second")
+        XCTAssertThrowsError(try db.bookmark("a", at: .nan, title: "Bad"))
+    }
+
+    func testProfiles() {
+        XCTAssertEqual(AnalysisProfile.automatic.mode(for: "Sports Highlights"), 1)
+        XCTAssertEqual(AnalysisProfile.automatic.mode(for: "My_Tutorial"), 2)
+        XCTAssertEqual(AnalysisProfile.balanced.mode(for: "Sports"), 0)
+        XCTAssertEqual(AnalysisProfile.motion.mode(for: "Lecture"), 1)
+    }
+
+    func testBoundaries() throws {
+        for duration in [Double.nan, .infinity, 0, -1] {
+            XCTAssertTrue(PreviewSegment.candidates(duration: duration).isEmpty)
+        }
+        XCTAssertEqual(PreviewSegment.candidates(duration: 4), [PreviewSegment(start: 0, length: 4)])
+        for duration in [20.0, 20.1, 80, 7200] {
+            let options = PreviewSegment.candidates(duration: duration)
+            XCTAssertLessThanOrEqual(options.count, 8)
+            XCTAssertEqual(options.first?.start, 0)
+            XCTAssertEqual(options.last?.start, duration - 20)
+            XCTAssertTrue(options.allSatisfy { $0.start >= 0 && $0.length == 20 && $0.start + $0.length <= duration })
+        }
+    }
+
+    func testRanking() throws {
+        XCTAssertNil(PreviewSegment.score([[0,0], [0,0]]))
+        XCTAssertNil(PreviewSegment.score([[1], [2,3]]))
+        let still = try XCTUnwrap(PreviewSegment.score([[10,200], [10,200]]))
+        let moving = try XCTUnwrap(PreviewSegment.score([[10,200], [35,225]]))
+        XCTAssertGreaterThan(moving, still)
+    }
+
+    func testResumeIsolation() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        do {
+            let catalog = try Catalog(path: path)
+            try catalog.add(id: "a", title: "A's film")
+            try catalog.toggle("a")
+            try catalog.save(70, id: "a", session: .playback)
+            try catalog.save(12, id: "a", session: .preview)
+            try catalog.cache(PreviewSegment(start: 5, length: 20), id: "a", version: 1)
+            XCTAssertThrowsError(try catalog.save(.nan, id: "a", session: .playback))
+        }
+        let catalog = try Catalog(path: path)
+        let movie = try XCTUnwrap(catalog.list().first)
+        XCTAssertEqual(try catalog.cached(id: "a", version: 1)?.start, 5)
+        XCTAssertNil(try catalog.cached(id: "a", version: 2))
+        XCTAssertEqual(movie.position, 70)
+        XCTAssertTrue(movie.favorite)
+        XCTAssertEqual(movie.title, "A's film")
+    }
+}
