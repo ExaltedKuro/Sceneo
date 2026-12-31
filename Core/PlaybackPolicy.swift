@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 enum PlaybackPolicy {
     static func tapOffset(fraction: Double, interval: Int) -> Int {
@@ -28,13 +29,19 @@ enum PlaybackPolicy {
     }
 }
 
-
 enum GridPosition {
     static func current(_ frames: [Int: CGRect], height: CGFloat, count: Int) -> Int? {
         guard height > 0, count > 0 else { return nil }
-        let visible = frames.filter { $0.value.maxY > 0 && $0.value.minY < height && (0..<count).contains($0.key) }
-        let last = count - 1
-        if (visible[last]?.maxY ?? .infinity) <= height - 10 && (visible[0]?.minY ?? -1) < 0 { return last }
-        return visible.filter { $0.value.maxY > min($0.value.height * 0.45, height * 0.25) }.keys.min() ?? visible.keys.min()
+        var top = count
+        var partial = count
+        for (i, frame) in frames {
+            guard i >= 0, i < count, frame.maxY > 0, frame.minY < height else { continue }
+            if i == count - 1, frame.maxY <= height - 10, (frames[0]?.minY ?? -1) < 0 { return i }
+            partial = Swift.min(partial, i)
+            let threshold = Swift.min(frame.size.height * 0.45, height * 0.25)
+            if frame.maxY > threshold { top = Swift.min(top, i) }
+        }
+        if top < count { return top }
+        return partial < count ? partial : nil
     }
 }
