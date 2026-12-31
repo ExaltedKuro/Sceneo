@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
     @Published var importing = false
     #if SCENEO_SMOKE && targetEnvironment(simulator)
     @Published var sampleDetails: Movie?
+    var measuredSample: VideoTiming?
     #endif
     private(set) var catalog: Catalog?
     private let folder = URL.applicationSupportDirectory.appending(path: "Sceneo")
@@ -14,6 +15,11 @@ import UniformTypeIdentifiers
     private let memory: Bool
     private let network: Bool
     private let shareID: UUID?
+
+    func lastRuntime(_ id: String) -> Double? {
+        guard !memory else { return nil }
+        return WatchHistory.shared.items.first { $0.movieID == id && $0.shareID == shareID }?.duration
+    }
 
     func recordPlayback(_ id: String, stream: NetworkStream?) {
         guard !memory, let movie = movies.first(where: { $0.id == id }),
@@ -316,7 +322,9 @@ struct Root: View {
         .onAppear { WatchHistory.shared.migrate(library, shares: shares.items) }
         #if SCENEO_SMOKE && targetEnvironment(simulator)
         .sheet(item: $library.sampleDetails) { movie in
-            NavigationStack { Details(id: movie.id) }
+            NavigationStack {
+                Details(id: movie.id).toolbar { Button("Done") { library.sampleDetails = nil } }
+            }
         }
         #endif
         .sheet(isPresented: $network) { NetworkBrowser(onFolder: selectFolder) }
@@ -351,7 +359,7 @@ struct Root: View {
         WatchShelf(history: .shared, open: { replay = $0 }, browse: { selection = .library }, choose: { folder in
             selectFolder(folder, [folder.root])
             selection = .library
-        })
+        }, addShare: { addingSMB = true }, addLocal: { picker = true })
     }
 
     func page(_ section: SectionID) -> some View {
@@ -517,7 +525,7 @@ struct Details: View {
     @State private var measuring = true
 
     private func playbackAction(_ movie: Movie) -> some View {
-        let timing = VideoTiming(duration: runtime, position: movie.position)
+        let timing = VideoTiming(duration: runtime ?? library.lastRuntime(movie.id), position: movie.position)
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 if let duration = timing.duration {
@@ -635,6 +643,11 @@ struct Details: View {
                 guard !Task.isCancelled else { source.remote?.cancel(); return }
                 runtime = duration
                 measuring = false
+                #if SCENEO_SMOKE && targetEnvironment(simulator)
+                if library.sampleDetails?.id == id {
+                    library.measuredSample = VideoTiming(duration: duration, position: movie.position)
+                }
+                #endif
                 if automatic && phase == .active && !playing && preview.owner != token {
                     start(movie, url, media: source)
                 } else { source.remote?.cancel() }

@@ -198,6 +198,12 @@ import Foundation
                 let originalSetting = store.object(forKey: "automatic")
                 store.set(false, forKey: "automatic")
                 library.sampleDetails = pick
+                for _ in 0..<150 {
+                    if library.measuredSample != nil { break }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                guard let timing = library.measuredSample, let left = timing.remaining,
+                      abs(left - 8) < 0.25, let cached = library.lastRuntime(saved.id), abs(cached - 12) < 0.25 else { return }
                 await capture("Details")
                 library.sampleDetails = nil
                 try await Task.sleep(for: .milliseconds(500))

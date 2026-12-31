@@ -102,6 +102,8 @@ struct WatchShelf: View {
     let open: (WatchedVideo) -> Void
     let browse: () -> Void
     let choose: (SharedFolder) -> Void
+    let addShare: () -> Void
+    let addLocal: () -> Void
     @State private var focused: UUID?
 
     var body: some View {
@@ -111,11 +113,35 @@ struct WatchShelf: View {
                 if history.items.isEmpty { welcome }
                 else { carousel }
                 if !shares.items.isEmpty { networks }
+                else if library.movies.isEmpty && history.items.isEmpty { sources }
                 let picks = saved.all(in: library)
                 if !picks.isEmpty { savedRow(picks) }
                 if !library.movies.isEmpty { imports }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 18)
         }.background { NightBackdrop() }
+    }
+
+    private var sources: some View {
+        VStack(spacing: 12) {
+            ShelfHeading(title: "Add to your library")
+            source("Shared folder", "Stream from a computer or NAS", "externaldrive.connected.to.line.below", addShare)
+            source("Import video", "Keep a copy on this device", "square.and.arrow.down", addLocal)
+        }
+    }
+
+    private func source(_ title: String, _ subtitle: String, _ icon: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon).font(.title3).foregroundStyle(Cinema.lilac)
+                    .frame(width: 44, height: 44).background(Cinema.purple.opacity(0.22), in: Circle())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    Text(subtitle).font(.caption).foregroundStyle(Cinema.silver)
+                }.multilineTextAlignment(.leading)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(Cinema.lilac).font(.caption.bold())
+            }.padding(14).background(Cinema.panel, in: RoundedRectangle(cornerRadius: 18))
+        }.buttonStyle(.plain).padding(.horizontal, 20)
     }
 
     private var welcome: some View {
@@ -172,8 +198,13 @@ struct WatchShelf: View {
                 if progress > 0 {
                     Text("Resume").font(.headline)
                     Spacer()
-                    Text(Duration.seconds(progress).formatted(.time(pattern: .hourMinuteSecond)))
-                        .font(.caption.monospacedDigit()).foregroundStyle(Cinema.gold)
+                    if let length = video.duration, length > progress {
+                        Text(VideoTiming.label(length - progress) + " left")
+                            .font(.caption.monospacedDigit()).foregroundStyle(Cinema.gold)
+                    } else {
+                        Text(Duration.seconds(progress).formatted(.time(pattern: .hourMinuteSecond)))
+                            .font(.caption.monospacedDigit()).foregroundStyle(Cinema.gold)
+                    }
                 } else { Text("Watch again").font(.headline) }
             }
             if let duration = video.duration, duration > 0, progress > 0 {
