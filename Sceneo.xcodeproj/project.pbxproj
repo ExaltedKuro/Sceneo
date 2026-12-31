@@ -11,7 +11,7 @@ EEEEEEEEEEEEEEEEEEEEE102 = { isa = PBXBuildFile; fileRef = EEEEEEEEEEEEEEEEEEEEE
 DDDDDDDDDDDDDDDDDDDDDD10 = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/videolan/vlckit.git"; requirement = { kind = revision; revision = "55468e6a5363c9d168230e6301beeabc6a38dfdf"; }; };
 DDDDDDDDDDDDDDDDDDDDDD11 = { isa = XCSwiftPackageProductDependency; package = DDDDDDDDDDDDDDDDDDDDDD10; productName = VLCKit; };
 DDDDDDDDDDDDDDDDDDDDDD12 = { isa = PBXBuildFile; productRef = DDDDDDDDDDDDDDDDDDDDDD11; };
-DDDDDDDDDDDDDDDDDDDDDD20 = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/meganz/sdk.git"; requirement = { kind = revision; revision = "8775533fe50255723c45ab8abf4e14285a592d51"; }; };
+DDDDDDDDDDDDDDDDDDDDDD20 = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/meganz/sdk.git"; requirement = { kind = revision; revision = "63daa4d1be2944210b974e5f7006641cbd353b80"; }; };
 DDDDDDDDDDDDDDDDDDDDDD21 = { isa = XCSwiftPackageProductDependency; package = DDDDDDDDDDDDDDDDDDDDDD20; productName = MEGASdk; };
 DDDDDDDDDDDDDDDDDDDDDD22 = { isa = PBXBuildFile; productRef = DDDDDDDDDDDDDDDDDDDDDD21; };
 
