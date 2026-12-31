@@ -56,6 +56,6 @@ jobs:
         if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
         with:
           name: Sceneo-Screens-${{ github.sha }}
-          path: .build/screens/*.png
+          path: .build/screens/
           retention-days: 7
           if-no-files-found: warn

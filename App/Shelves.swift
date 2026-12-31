@@ -557,6 +557,7 @@ struct TitleGrid<Item, Tile: View>: View {
     private let tile: (Item) -> Tile
     @State private var first: Int?
     @State private var dragging: String?
+    @State private var pinned: String?
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var width
 
@@ -589,6 +590,7 @@ struct TitleGrid<Item, Tile: View>: View {
 
     private var current: String {
         if let dragging { return dragging }
+        if let pinned, offsets[pinned] != nil { return pinned }
         if let first, tiles.indices.contains(first) { return tiles[first].letter }
         return letters.first ?? ""
     }
@@ -608,10 +610,14 @@ struct TitleGrid<Item, Tile: View>: View {
                         }.id(i)
                     }
                 }
-                .padding(.leading, 16).padding(.trailing, 34).padding(.vertical, 14)
+                .padding(.leading, 16).padding(.trailing, 48).padding(.vertical, 14)
             }
             .scrollIndicators(.hidden)
             .coordinateSpace(name: "titleGrid")
+            .simultaneousGesture(DragGesture(minimumDistance: 3).onChanged { _ in
+                if pinned != nil { pinned = nil }
+            })
+            .onChange(of: letters) { _, _ in pinned = nil }
             .onPreferenceChange(TilePositions.self) { frames in
                 let next = GridPosition.current(frames, height: viewport.size.height, count: tiles.count)
                 if next != first { first = next }
@@ -621,6 +627,7 @@ struct TitleGrid<Item, Tile: View>: View {
                 if !letters.isEmpty {
                     AlphabetRail(letters: letters, current: current, drag: $dragging) { letter in
                         guard let index = offsets[letter] else { return }
+                        pinned = letter
                         proxy.scrollTo(index - index % count, anchor: .top)
                     }
                 }
@@ -638,39 +645,73 @@ struct TitleGrid<Item, Tile: View>: View {
     }
 }
 
+// Interpolate a single crest so intermediate letters lift even on a fast fling.
+// The underlying gesture stays in a fixed column, independent of the offsets.
+struct IndexWave: View, Animatable {
+    let letters: [String]
+    let step: CGFloat
+    var focus: Double
+    var animatableData: Double {
+        get { focus }
+        set { focus = newValue }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(letters.indices, id: \.self) { index in
+                glyph(at: index)
+            }
+        }
+        .frame(width: 42, alignment: .trailing)
+    }
+
+    private func glyph(at index: Int) -> some View {
+        let distance = abs(Double(index) - focus)
+        let lift = GridPosition.wave(distance)
+        let strength = max(0, 1 - distance)
+        let diameter = min(25, step * 1.18)
+        return ZStack {
+            Circle().fill(Cinema.gold)
+                .frame(width: diameter, height: diameter)
+                .shadow(color: Cinema.gold.opacity(0.34), radius: 5)
+                .opacity(strength)
+            Group {
+                if letters[index] == "⌑" { Image(systemName: "folder.fill") }
+                else { Text(letters[index]) }
+            }
+            .font(.system(size: min(11.5, step * 0.63), weight: .bold, design: .rounded))
+            .foregroundStyle(distance < 0.5 ? Cinema.ink : (distance < 2 ? Cinema.silver : Cinema.lilac))
+            .scaleEffect(1 + 0.12 * lift + 0.23 * strength)
+        }
+        .frame(width: 28, height: step)
+        .offset(x: -18 * lift)
+    }
+}
+
 private struct AlphabetRail: View {
     let letters: [String]
     let current: String
     @Binding var drag: String?
     let jump: (String) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
-            let step = min(21, geometry.size.height / CGFloat(letters.count))
-            VStack(spacing: 0) {
-                ForEach(letters, id: \.self) { letter in
-                    Group {
-                        if letter == "⌑" { Image(systemName: "folder.fill") }
-                        else { Text(letter) }
-                    }.font(.system(size: min(11, step * 0.7), weight: .bold, design: .rounded))
-                        .foregroundStyle(letter == current ? Color.black : violet)
-                        .frame(width: 28, height: step)
-                        .background {
-                            if letter == current { Circle().fill(Cinema.gold).frame(width: min(step, 19)) }
-                        }
-                }
-            }
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                let i = min(letters.count - 1, max(0, Int(value.location.y / max(step, 1))))
-                if drag != letters[i] {
+            let step = min(22, max(1, (geometry.size.height - 12) / CGFloat(max(1, letters.count))))
+            let index = letters.firstIndex(of: current) ?? 0
+            IndexWave(letters: letters, step: step, focus: Double(index))
+                .animation(reduceMotion ? nil : .interactiveSpring(response: 0.23, dampingFraction: 0.9),
+                           value: index)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                    let i = min(letters.count - 1, max(0, Int(value.location.y / step)))
+                    guard letters.indices.contains(i), drag != letters[i] else { return }
                     drag = letters[i]
                     jump(letters[i])
-                }
-            }.onEnded { _ in drag = nil })
-            .frame(maxHeight: .infinity)
+                }.onEnded { _ in drag = nil })
+                .frame(maxHeight: .infinity)
         }
-        .frame(width: 28)
+        .frame(width: 42)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Title index")
         .accessibilityValue(current == "⌑" ? "Folders" : current)

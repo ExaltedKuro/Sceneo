@@ -42,6 +42,7 @@ sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     grep -Fxq 'PASS HTTP HTTPS WebDAV SMB' "$report"
     mkdir -p .build/screens
+    if [[ "$family" == iPhone ]]; then cp "$data/Documents/Index.gif" .build/screens/Index.gif; fi
     for screen in Welcome Home Details; do
       cp "$data/Documents/$screen.png" ".build/screens/$family-$screen.png"
     done

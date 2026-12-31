@@ -34,6 +34,11 @@ enum PlaybackPolicy {
 }
 
 enum GridPosition {
+    static func wave(_ distance: Double) -> Double {
+        let phase = min(1, abs(distance) / 3.25)
+        return (1 + cos(.pi * phase)) / 2
+    }
+
     static func current(_ frames: [Int: CGRect], height: CGFloat, count: Int) -> Int? {
         guard height > 0, count > 0 else { return nil }
         var top = count

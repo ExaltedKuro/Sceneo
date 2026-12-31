@@ -1,10 +1,38 @@
 #if SCENEO_SMOKE && targetEnvironment(simulator)
 import AVFoundation
 import UIKit
+import SwiftUI
+import ImageIO
+import UniformTypeIdentifiers
 import Foundation
 
 @MainActor enum SimulatorCheck {
     // The hosted simulator has only the test movies and its disposable share.
+    // Render the same SwiftUI rail as the gallery at fractional positions in both directions.
+    private static func captureIndex() {
+        guard ProcessInfo.processInfo.environment["SCENEO_UI_CHECK"] == "1",
+              UIDevice.current.userInterfaceIdiom == .phone else { return }
+        let file = URL.documentsDirectory.appending(path: "Index.gif")
+        let count = 80
+        guard let gif = CGImageDestinationCreateWithURL(file as CFURL, UTType.gif.identifier as CFString, count, nil) else { return }
+        let options = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]]
+        CGImageDestinationSetProperties(gif, options as CFDictionary)
+        let letters = Array("ABCDEFGHIJKLMN").map(String.init)
+        for i in 0..<count {
+            let phase = Double(i) * 2 * Double.pi / Double(count)
+            let focus = 6.5 - 5.5 * cos(phase)
+            let rail = IndexWave(letters: letters, step: 22, focus: focus)
+                .frame(width: 88, height: 340, alignment: .trailing)
+                .padding(.trailing, 8).background(Cinema.ink)
+            let renderer = ImageRenderer(content: rail)
+            renderer.scale = 2
+            guard let frame = renderer.cgImage else { return }
+            let delay = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.05]]
+            CGImageDestinationAddImage(gif, frame, delay as CFDictionary)
+        }
+        CGImageDestinationFinalize(gif)
+    }
+
     private static func capture(_ name: String) async {
         guard ProcessInfo.processInfo.environment["SCENEO_UI_CHECK"] == "1" else { return }
         try? await Task.sleep(for: .seconds(1))
@@ -27,6 +55,7 @@ import Foundation
         defer { preview.stop(token) }
         do {
             await capture("Welcome")
+            captureIndex()
             stage = "watch history"
             let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: file) }

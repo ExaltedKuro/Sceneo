@@ -8,6 +8,14 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(PlaybackPolicy.tapOffset(fraction: 0.9, interval: 15), 15)
     }
 
+    func testIndexWave() {
+        XCTAssertEqual(GridPosition.wave(0), 1)
+        XCTAssertGreaterThan(GridPosition.wave(1), GridPosition.wave(2))
+        XCTAssertGreaterThan(GridPosition.wave(2), GridPosition.wave(3))
+        XCTAssertEqual(GridPosition.wave(0.5), GridPosition.wave(-0.5))
+        XCTAssertEqual(GridPosition.wave(4), 0, accuracy: 0.0001)
+    }
+
     func testIndexFollowsVisibleRows() {
         func tile(_ y: Int) -> CGRect { CGRect(x: 0, y: y, width: 120, height: 200) }
         XCTAssertEqual(GridPosition.current([0: tile(14), 3: tile(232)], height: 600, count: 30), 0)
