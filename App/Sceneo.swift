@@ -183,6 +183,7 @@ import UniformTypeIdentifiers
     @StateObject private var downloads: OfflineStore
     init() {
         let local = Library()
+        SyncEngine.shared.register(local)
         _library = StateObject(wrappedValue: local)
         _downloads = StateObject(wrappedValue: OfflineStore(local))
     }
@@ -220,6 +221,7 @@ enum SectionID: String, CaseIterable, Identifiable {
 }
 
 struct Root: View {
+    @Environment(\.scenePhase) private var syncPhase
     @EnvironmentObject private var cloud: CloudStore
     @AppStorage("autoIndex") private var autoIndex = true
     @State private var unified = true
@@ -364,6 +366,11 @@ struct Root: View {
         }
         .onChange(of: shares.items) { previous, current in
             for old in previous where !current.contains(old) { index.remove(old.id) }
+        }
+        .task(id: syncPhase) {
+            if syncPhase == .active && SyncEngine.shared.automatic {
+                await SyncEngine.shared.run(library, scheduled: true)
+            }
         }
         .onAppear { WatchHistory.shared.migrate(library, shares: shares.items) }
         #if SCENEO_SMOKE && targetEnvironment(simulator)

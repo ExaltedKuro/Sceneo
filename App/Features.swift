@@ -1,3 +1,4 @@
+import BackgroundTasks
 import SwiftUI
 import LocalAuthentication
 import Vision
@@ -369,11 +370,19 @@ struct Transfer: Codable, FileDocument {
 
     @MainActor static func keys(_ library: Library) async throws -> [String: String] {
         let urls = library.movies.map { ($0.id, library.url($0)) }
-        return try await Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .utility) {
+            // Imported copies have immutable contents and unique IDs.
+            let file = SharedFolder.base.appending(path: "sync-fingerprints.json")
+            let cache = (try? JSONDecoder().decode([String:String].self, from: Data(contentsOf: file))) ?? [:]
             var keys = [String: String]()
-            for (id, url) in urls { keys[id] = try fingerprint(url) }
+            for (id, url) in urls {
+                try Task.checkCancellation()
+                keys[id] = try cache[id] ?? fingerprint(url)
+            }
+            if keys != cache { try JSONEncoder().encode(keys).write(to: file, options: [.atomic, .completeFileProtection]) }
             return keys
-        }.value
+        }
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
 
     @MainActor static func make(_ library: Library, keys: [String:String]) throws -> Transfer {
@@ -483,6 +492,7 @@ struct SyncState: Codable {
                 let merged = try Self.merge(local, remote, since: baseline)
                 let data = try JSONEncoder().encode(Envelope(format: format, payload: merged))
                 guard merged.valid, data.count <= 16777216 else { throw CocoaError(.fileWriteOutOfSpace) }
+                try Task.checkCancellation()
                 try data.write(to: file, options: .atomic)
                 return merged
             }
@@ -493,73 +503,130 @@ struct SyncState: Codable {
     }
 }
 
+@MainActor final class SyncEngine: ObservableObject {
+    static let shared = SyncEngine()
+    static let identifier = "local.sceneo.library-sync"
+    @Published var sync = SyncState.load()
+    @Published var message = ""
+    @Published private(set) var busy = false
+    @Published private(set) var automatic = UserDefaults.standard.bool(forKey: "automaticSync")
+
+    func register(_ library: Library) {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.identifier, using: .main) { task in
+            let work = Task { @MainActor in
+                self.schedule()
+                let done = await self.run(library, scheduled: true)
+                task.setTaskCompleted(success: done)
+            }
+            task.expirationHandler = { work.cancel() }
+        }
+        schedule()
+    }
+
+    func enable(_ value: Bool) {
+        automatic = value
+        UserDefaults.standard.set(value, forKey: "automaticSync")
+        schedule()
+    }
+
+    func schedule() {
+        let scheduler = BGTaskScheduler.shared
+        scheduler.cancel(taskRequestWithIdentifier: Self.identifier)
+        guard automatic else { return }
+        let request = BGProcessingTaskRequest(identifier: Self.identifier)
+        request.requiresNetworkConnectivity = true
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 1800)
+        do { try scheduler.submit(request) }
+        catch { message = "iOS background scheduling unavailable. Foreground refresh remains enabled." }
+    }
+
+    @discardableResult
+    func run(_ library: Library, scheduled: Bool = false) async -> Bool {
+        guard !busy, !Task.isCancelled, UIApplication.shared.isProtectedDataAvailable else { return false }
+        if scheduled {
+            guard automatic, !FullPlayback.isBusy, !library.importing,
+                  !UserDefaults.standard.bool(forKey: "privatePlayback") else { return false }
+            if sync == nil { sync = SyncState.load() }
+        }
+        guard let sync, !scheduled || sync.link.id == SyncState.load()?.link.id else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            let keys = try await Transfer.keys(library)
+            try Task.checkCancellation()
+            let local = try Transfer.make(library, keys: keys)
+            let operation = Task.detached(priority: .utility) { try sync.exchange(local) }
+            let (merged, link) = try await withTaskCancellationHandler {
+                try await operation.value
+            } onCancel: { operation.cancel() }
+            try Task.checkCancellation()
+            guard try Transfer.make(library, keys: keys).records == local.records else {
+                message = "Local edits detected during sync. Sync again before using another device."
+                return false
+            }
+            let count = try merged.apply(library, keys: keys)
+            let snapshot = try Transfer.make(library, keys: keys)
+            var next = SyncState(link: link)
+            for record in snapshot.records { next.baseline[record.key] = try SyncState.signature(record) }
+            try JSONEncoder().encode(next).write(to: SyncState.url, options: [.atomic, .completeFileProtection])
+            self.sync = next
+            message = "Synced \(count) local videos · " + Date().formatted(date: .abbreviated, time: .shortened)
+            return true
+        } catch {
+            message = "Sync incomplete. Check folder access, storage and the shared file."
+            return false
+        }
+    }
+}
+
 struct SyncPanel: View {
     @EnvironmentObject private var library: Library
-    @State private var sync = SyncState.load()
+    @ObservedObject private var engine = SyncEngine.shared
     @State private var picker = false
-    @State private var busy = false
-    @State private var message = ""
+
+
     @State private var confirm = false
 
     var body: some View {
         Section("Shared folder sync") {
             Text("Choose the same private cloud folder on both devices. Sync Now exchanges progress, lists, tags and bookmarks for identical local files. Anyone with folder access can read or change this data.")
-            if let sync {
+            if let sync = engine.sync {
                 Text(sync.link.title).font(.headline)
                 Button("Sync now", systemImage: "arrow.triangle.2.circlepath") { confirm = true }
-                    .disabled(busy)
+                    .disabled(engine.busy)
+                if SyncState.load()?.link.id == sync.link.id {
+                    Toggle("Automatic sync", isOn: Binding(get: { engine.automatic }, set: { engine.enable($0) }))
+                        .disabled(engine.busy)
+                    Text("Refreshes on opening Sceneo and when iOS schedules background work. Locked devices or offline providers may defer sync.").font(.caption)
+                }
                 Button("Disconnect folder", role: .destructive) {
                     do {
                         if FileManager.default.fileExists(atPath: SyncState.url.path) {
                             try FileManager.default.removeItem(at: SyncState.url)
                         }
-                        self.sync = nil
-                        message = "The shared file remains in the folder."
-                    } catch { message = "Unable to disconnect" }
-                }.disabled(busy)
+                        engine.enable(false)
+                        engine.sync = nil
+                        engine.message = "The shared file remains in the folder."
+                    } catch { engine.message = "Unable to disconnect" }
+                }.disabled(engine.busy)
             } else { Button("Choose sync folder") { picker = true } }
-            if busy { ProgressView("Comparing videos…") }
-            if !message.isEmpty { Text(message).font(.footnote) }
+            if engine.busy { ProgressView("Comparing videos…") }
+            if !engine.message.isEmpty { Text(engine.message).font(.footnote) }
         }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.folder]) { result in
             do {
                 let access = try CloudAccess(result.get())
-                sync = SyncState(link: try access.link(provider: .other, folder: true))
-                message = ""
-            } catch { message = "Choose a folder that supports read and write access." }
+                engine.sync = SyncState(link: try access.link(provider: .other, folder: true))
+                engine.message = ""
+            } catch { engine.message = "Choose a folder that supports read and write access." }
         }
         .confirmationDialog("Sync with Sceneo-sync-v1.json?", isPresented: $confirm, titleVisibility: .visible) {
-            Button("Sync now") { run() }
+            Button("Sync now") { Task { await engine.run(library) } }
         } message: {
             Text("First sync uses shared values for matching videos. Later, local changes take priority over conflicts. Bookmarks are combined. Sync one device at a time and let Files finish uploading.")
         }
     }
 
-    private func run() {
-        guard let sync, !busy else { return }
-        busy = true
-        message = ""
-        Task {
-            defer { busy = false }
-            do {
-                let keys = try await Transfer.keys(library)
-                let local = try Transfer.make(library, keys: keys)
-                let (merged, link) = try await Task.detached(priority: .utility) { try sync.exchange(local) }.value
-                let current = try Transfer.make(library, keys: keys)
-                guard current.records == local.records else {
-                    message = "Local edits detected during sync. Sync again before using another device."
-                    return
-                }
-                let count = try merged.apply(library, keys: keys)
-                let snapshot = try Transfer.make(library, keys: keys)
-                var next = SyncState(link: link)
-                for record in snapshot.records { next.baseline[record.key] = try SyncState.signature(record) }
-                try JSONEncoder().encode(next).write(to: SyncState.url, options: [.atomic, .completeFileProtection])
-                self.sync = next
-                message = "Synced \(count) local videos"
-            } catch { message = "Sync incomplete. Check folder access, storage and the shared file." }
-        }
-    }
 }
 
 struct DeviceTools: View {
