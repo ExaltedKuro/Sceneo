@@ -212,6 +212,14 @@ final class Catalog {
         return movies
     }
 
+    func savedTitles() throws -> [Movie] {
+        var movies = [Movie]()
+        try query("SELECT id,title,position,favorite,watched,queued,collection,tags FROM movies JOIN organization ON movie=id WHERE queued=1 OR favorite=1 ORDER BY movies.rowid DESC") { row in
+            movies.append(decodeMovie(row))
+        }
+        return movies
+    }
+
     func previousPlays() throws -> [Movie] {
         var movies = [Movie]()
         try query("SELECT id,title,position,favorite,watched,queued,collection,tags FROM movies JOIN organization ON movie=id WHERE watched=1 OR position>0 ORDER BY movies.rowid DESC LIMIT 20") { row in

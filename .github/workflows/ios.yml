@@ -51,3 +51,11 @@ jobs:
           SCENEO_HOSTED: ${{ runner.environment }}
         if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
         run: bash Scripts/smoke-ios.sh iPad
+      - name: Save simulator screenshots from test media
+        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
+        with:
+          name: Sceneo-Screens-${{ github.sha }}
+          path: .build/screens/*.png
+          retention-days: 7
+          if-no-files-found: warn

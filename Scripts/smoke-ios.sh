@@ -22,6 +22,7 @@ sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   xcrun simctl bootstatus "$device" -b
   if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     source Scripts/network-ci.sh
+    export SIMCTL_CHILD_SCENEO_UI_CHECK=1
   fi
   xcrun simctl install "$device" "$app"
   result=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" --sceneo-smoke)
@@ -40,6 +41,10 @@ sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   echo "$family media check: $(cat "$report")"
   if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     grep -Fxq 'PASS HTTP HTTPS WebDAV SMB' "$report"
+    mkdir -p .build/screens
+    for screen in Welcome Home; do
+      cp "$data/Documents/$screen.png" ".build/screens/$family-$screen.png"
+    done
   else
     grep -Fxq 'LOCAL ONLY' "$report"
   fi

@@ -1,8 +1,22 @@
 #if SCENEO_SMOKE && targetEnvironment(simulator)
 import AVFoundation
+import UIKit
 import Foundation
 
 @MainActor enum SimulatorCheck {
+    // The hosted simulator has only the test movies and its disposable share.
+    private static func capture(_ name: String) async {
+        guard ProcessInfo.processInfo.environment["SCENEO_UI_CHECK"] == "1" else { return }
+        try? await Task.sleep(for: .seconds(1))
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        try? image.pngData()?.write(to: URL.documentsDirectory.appending(path: name + ".png"))
+    }
+
     static func run(library: Library, preview: Preview) async {
         let report = URL.documentsDirectory.appending(path: "sceneo-result.txt")
         var stage = "fixture"
@@ -12,6 +26,7 @@ import Foundation
         let token = UUID()
         defer { preview.stop(token) }
         do {
+            await capture("Welcome")
             stage = "watch history"
             let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: file) }
@@ -171,6 +186,11 @@ import Foundation
             stage = "durable checkpoint"
             guard let saved = try db.list().first(where: { $0.id == imported.id }),
                   abs(saved.position - 4) < 0.15 else { return }
+            stage = "saved shelf"
+            library.favorite(saved)
+            library.update { try $0.queue(saved.id) }
+            guard let pick = try db.savedTitles().first(where: { $0.id == saved.id }), pick.favorite, pick.queued else { return }
+            await capture("Home")
             stage = "resume at checkpoint"
             await full.open(saved, url: copy, library: library, language: "en")
             guard full.ready, abs(full.player.currentTime().seconds - 4) < 0.5 else { return }

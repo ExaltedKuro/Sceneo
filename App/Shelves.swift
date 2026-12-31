@@ -8,6 +8,8 @@ struct WatchedVideo: Codable, Identifiable, Equatable {
     let title: String
     let shareID: UUID?
     let remote: URL?
+    var position: Double? = nil
+    var duration: Double? = nil
     var poster: URL { SharedFolder.base.appending(path: id.uuidString + ".jpg") }
 }
 
@@ -49,7 +51,7 @@ struct WatchedVideo: Codable, Identifiable, Equatable {
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtection])
-            for old in items where !next.contains(old) && old.remote != nil {
+            for old in items where !next.contains(where: { $0.id == old.id }) && old.remote != nil {
                 try? FileManager.default.removeItem(at: old.poster)
             }
             items = next
@@ -61,8 +63,17 @@ struct WatchedVideo: Codable, Identifiable, Equatable {
         replace(items.filter { share != nil ? $0.shareID != share : ($0.shareID != nil || $0.movieID != local) })
     }
 
+    func checkpoint(_ movieID: String, share: UUID?, time: Double, duration: Double) {
+        guard let i = items.firstIndex(where: { $0.movieID == movieID && $0.shareID == share }),
+              items[i].position != time || items[i].duration != duration else { return }
+        var next = items
+        next[i].position = time
+        next[i].duration = duration
+        replace(next)
+    }
+
     func savePoster(_ data: Data, for video: WatchedVideo) {
-        guard items.contains(video), !FileManager.default.fileExists(atPath: video.poster.path) else { return }
+        guard items.contains(where: { $0.id == video.id }), !FileManager.default.fileExists(atPath: video.poster.path) else { return }
         try? data.write(to: video.poster, options: [.atomic, .completeFileProtection])
         objectWillChange.send()
     }
@@ -77,7 +88,7 @@ struct WatchedVideo: Codable, Identifiable, Equatable {
         guard let stream, let remote, !FileManager.default.fileExists(atPath: video.poster.path) else { return }
         Task {
             guard let data = await Stills.shared.poster(remote, stream: stream),
-                  items.contains(video) else { return }
+                  items.contains(where: { $0.id == video.id }) else { return }
             savePoster(data, for: video)
         }
     }
@@ -87,64 +98,167 @@ struct WatchShelf: View {
     @ObservedObject var history: WatchHistory
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var shares: SharedFolders
+    @EnvironmentObject private var saved: SavedTitles
     let open: (WatchedVideo) -> Void
     let browse: () -> Void
+    let choose: (SharedFolder) -> Void
     @State private var focused: UUID?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Recently watched").font(.title2.bold()).padding(.horizontal, 20)
+            VStack(alignment: .leading, spacing: 28) {
                 if history.failure { Text("Unable to load or save watch history.").padding(.horizontal) }
-                if history.items.isEmpty {
-                    ContentUnavailableView {
-                        Label("Your watch history", systemImage: "play.rectangle.on.rectangle")
-                    } description: {
-                        Text("Play a video to see it here. Sceneo remembers your last 20 videos.")
-                    } actions: {
-                        Button("Browse Library", action: browse).buttonStyle(.borderedProminent)
-                    }
-                } else {
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 14) {
-                            ForEach(history.items) { video in
-                                if let shareID = video.shareID, let folder = shares.items.first(where: { $0.id == shareID }) {
-                                    Button { open(video) } label: {
-                                        card(video, image: video.poster, source: folder.title)
-                                    }
-                                } else if video.shareID == nil, let movie = library.movies.first(where: { $0.id == video.movieID }) {
-                                    NavigationLink { Details(id: movie.id) } label: {
-                                        card(video, image: library.url(movie), source: "On device")
-                                    }
-                                }
+                if history.items.isEmpty { welcome }
+                else { carousel }
+                if !shares.items.isEmpty { networks }
+                let picks = saved.all(in: library)
+                if !picks.isEmpty { savedRow(picks) }
+                if !library.movies.isEmpty { imports }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 18)
+        }.background { NightBackdrop() }
+    }
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Spacer(minLength: 115)
+            Text("Settle in.").font(.system(.largeTitle, design: .rounded, weight: .heavy))
+            Text("Pick a video to start your recently watched shelf.")
+                .foregroundStyle(Cinema.silver).fixedSize(horizontal: false, vertical: true)
+            Button(action: browse) {
+                Label("Browse Library", systemImage: "play.fill")
+            }.buttonStyle(CinemaButton())
+        }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+            .background { Dusk() }.modifier(ArtworkFrame(radius: 26)).padding(.horizontal, 20)
+    }
+
+    private var carousel: some View {
+        let number = (history.items.firstIndex { $0.id == focused } ?? 0) + 1
+        return VStack(spacing: 14) {
+            ShelfHeading(title: "Recently watched", detail: "\(number) / \(history.items.count)")
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 12) {
+                    ForEach(history.items) { video in
+                        if let shareID = video.shareID, let folder = shares.items.first(where: { $0.id == shareID }) {
+                            Button { open(video) } label: {
+                                card(video, image: video.poster, source: folder.title, progress: video.position ?? 0)
                             }
-                        }.scrollTargetLayout()
+                        } else if video.shareID == nil, let movie = library.movies.first(where: { $0.id == video.movieID }) {
+                            NavigationLink { Details(id: movie.id) } label: {
+                                card(video, image: library.url(movie), source: "On device", progress: movie.position)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .contentMargins(.horizontal, 20, for: .scrollContent)
-                    .scrollTargetBehavior(.viewAligned)
-                    .scrollIndicators(.hidden)
-                    .scrollPosition(id: $focused)
-                    .onChange(of: history.items.first?.id) { _, value in focused = value }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical)
+                }.scrollTargetLayout()
+            }
+            .buttonStyle(.plain)
+            .contentMargins(.horizontal, 20, for: .scrollContent)
+            .scrollTargetBehavior(.viewAligned)
+            .scrollIndicators(.hidden)
+            .scrollPosition(id: $focused)
+            .onChange(of: history.items.first?.id) { _, value in focused = value }
         }
     }
 
-    private func card(_ video: WatchedVideo, image: URL, source: String) -> some View {
+    private func card(_ video: WatchedVideo, image: URL, source: String, progress: Double) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Artwork(url: image, poster: video.remote != nil)
-                .id(video.remote == nil || FileManager.default.fileExists(atPath: image.path))
-                .aspectRatio(16 / 9, contentMode: .fit)
-                .overlay(alignment: .bottomLeading) {
-                    Image(systemName: "play.circle.fill").font(.largeTitle).foregroundStyle(.white)
-                        .shadow(radius: 5).padding(14)
-                }.clipShape(RoundedRectangle(cornerRadius: 18))
-            Text(video.title).font(.title3.bold()).lineLimit(2, reservesSpace: true)
+            Spacer(minLength: 102)
             Label(source, systemImage: video.remote == nil ? "internaldrive" : "network")
-                .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                .font(.caption.weight(.semibold)).foregroundStyle(Cinema.silver).lineLimit(1)
+            Text(video.title).font(.system(.title2, design: .rounded, weight: .bold))
+                .multilineTextAlignment(.leading).lineLimit(2, reservesSpace: true)
+            HStack {
+                Image(systemName: "play.fill").font(.callout.bold()).frame(width: 40, height: 40)
+                    .foregroundStyle(Cinema.ink).background(Cinema.silver, in: Circle())
+                if progress > 0 {
+                    Text("Resume").font(.headline)
+                    Spacer()
+                    Text(Duration.seconds(progress).formatted(.time(pattern: .hourMinuteSecond)))
+                        .font(.caption.monospacedDigit()).foregroundStyle(Cinema.gold)
+                } else { Text("Watch again").font(.headline) }
+            }
+            if let duration = video.duration, duration > 0, progress > 0 {
+                ProgressView(value: min(1, progress / duration)).tint(Cinema.gold)
+                    .accessibilityLabel("Playback progress")
+            }
+        }.padding(20)
+        .frame(maxWidth: .infinity, minHeight: 300, alignment: .bottomLeading)
+        .background {
+            ZStack {
+                Dusk()
+                Artwork(url: image, poster: video.remote != nil)
+                    .id(video.remote == nil || FileManager.default.fileExists(atPath: image.path))
+                LinearGradient(stops: [.init(color: .clear, location: 0.15),
+                                       .init(color: Cinema.ink.opacity(0.78), location: 0.63),
+                                       .init(color: Cinema.ink, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+            }
         }
-        .containerRelativeFrame(.horizontal) { width, _ in min(600, width * 0.9) }
+        .modifier(ArtworkFrame(radius: 25))
+        .containerRelativeFrame(.horizontal) { width, _ in min(640, width * 0.93) }
+    }
+
+    private var networks: some View {
+        VStack(spacing: 12) {
+            ShelfHeading(title: "Your libraries")
+            ScrollView(.horizontal) {
+                HStack(spacing: 12) {
+                    ForEach(shares.items) { folder in
+                        Button { choose(folder) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "folder.fill").font(.title3)
+                                    .foregroundStyle(Cinema.lilac).frame(width: 42, height: 42)
+                                    .background(Cinema.purple.opacity(0.22), in: RoundedRectangle(cornerRadius: 13))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(folder.title).font(.headline).lineLimit(1)
+                                    Text("SMB").font(.caption2.bold()).tracking(1.5).foregroundStyle(Cinema.silver)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Cinema.lilac)
+                            }.padding(12).frame(width: 210).background(Cinema.panel, in: RoundedRectangle(cornerRadius: 19))
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal, 20)
+            }.scrollIndicators(.hidden)
+        }
+    }
+
+    private func savedRow(_ picks: [SavedPick]) -> some View {
+        VStack(spacing: 12) {
+            ShelfHeading(title: "My List")
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 14) {
+                    ForEach(picks.prefix(12)) { pick in
+                        PickLink(pick: pick, open: open) {
+                            VStack(alignment: .leading, spacing: 9) {
+                                SavedCover(pick: pick).frame(width: 168, height: 104).modifier(ArtworkFrame(radius: 14))
+                                    .overlay(alignment: .topTrailing) {
+                                        Image(systemName: pick.movie.favorite ? "heart.fill" : "bookmark.fill")
+                                            .font(.caption).foregroundStyle(Cinema.gold).padding(8)
+                                            .background(.black.opacity(0.65), in: Circle()).padding(7)
+                                    }
+                                Text(pick.movie.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            }.frame(width: 168, alignment: .leading)
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal, 20)
+            }.scrollIndicators(.hidden)
+        }
+    }
+
+    private var imports: some View {
+        VStack(spacing: 12) {
+            ShelfHeading(title: "On your device", detail: "\(library.movies.count)")
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 12) {
+                    ForEach(library.movies.prefix(12)) { movie in
+                        NavigationLink { Details(id: movie.id) } label: {
+                            GalleryTile(title: movie.title, icon: nil, url: library.url(movie), favorite: movie.favorite)
+                                .frame(width: 122)
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal, 20)
+            }.scrollIndicators(.hidden)
+        }
     }
 }
 
@@ -320,9 +434,9 @@ struct FolderShelf: View {
                 Button { open(folder) } label: {
                     HStack(spacing: 14) {
                         Image(systemName: "externaldrive.connected.to.line.below.fill")
-                            .font(.title2).foregroundStyle(.indigo)
+                            .font(.title2).foregroundStyle(Cinema.lilac)
                             .frame(width: 48, height: 48)
-                            .background(.indigo.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                            .background(Cinema.purple.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(folder.title).font(.headline).foregroundStyle(.primary)
                             Text("SMB · \(folder.root.host ?? "Server")").font(.caption).foregroundStyle(.secondary)
@@ -355,7 +469,7 @@ struct FolderShelf: View {
     }
 }
 
-private let violet = Color(red: 0.70, green: 0.56, blue: 1)
+private let violet = Cinema.lilac
 
 struct GalleryTile: View {
     let title: String
@@ -363,6 +477,7 @@ struct GalleryTile: View {
     let url: URL
     var connection: NetworkConnection? = nil
     var revision = ""
+    var favorite = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -384,9 +499,12 @@ struct GalleryTile: View {
                             }
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay { RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.12)) }
-            Text(title).font(.subheadline.weight(.medium)).lineLimit(2, reservesSpace: true)
+                .modifier(ArtworkFrame(radius: 16))
+                .overlay(alignment: .topTrailing) {
+                    if favorite { Image(systemName: "heart.fill").font(.caption).foregroundStyle(Cinema.gold)
+                        .padding(7).background(.black.opacity(0.65), in: Circle()).padding(7) }
+                }
+            Text(title).font(.system(.subheadline, design: .rounded, weight: .semibold)).lineLimit(2, reservesSpace: true)
                 .foregroundStyle(.white).multilineTextAlignment(.leading)
         }
         .contentShape(Rectangle())
@@ -485,7 +603,7 @@ struct TitleGrid<Item, Tile: View>: View {
             }
         }
         }
-        .background(Color.black.ignoresSafeArea())
+        .background { NightBackdrop() }
     }
 }
 
@@ -507,7 +625,7 @@ private struct AlphabetRail: View {
                         .foregroundStyle(letter == current ? Color.black : violet)
                         .frame(width: 28, height: step)
                         .background {
-                            if letter == current { Circle().fill(violet).frame(width: min(step, 19)) }
+                            if letter == current { Circle().fill(Cinema.gold).frame(width: min(step, 19)) }
                         }
                 }
             }

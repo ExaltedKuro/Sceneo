@@ -214,7 +214,7 @@ import Foundation
         let time = player.currentTime().seconds
         let duration = playbackDuration(item)
         guard time.isFinite, time >= 0, duration.isFinite, duration > 0 else { return }
-        library?.save(time >= duration - 0.1 ? 0 : time, id)
+        library?.save(time >= duration - 0.1 ? 0 : time, id, duration: duration)
     }
 
     private func observe(_ item: AVPlayerItem) {

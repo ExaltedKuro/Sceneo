@@ -201,6 +201,8 @@ struct LibrarySearch: View {
                 ContentUnavailableView.search(text: query)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background { NightBackdrop() }
         .searchable(text: $query, prompt: "Videos, folders, collections or tags")
         .task(id: terms.isEmpty) {
             if !terms.isEmpty { index.scan(shares) }

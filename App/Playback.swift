@@ -362,7 +362,8 @@ struct FullPlayer: View {
             Button(action: toggle) {
                 Image(systemName: session.finished ? "arrow.counterclockwise" : (playing ? "pause.fill" : "play.fill"))
                     .font(.title.bold()).frame(width: 68, height: 68)
-                    .background(.indigo.opacity(0.87), in: Circle())
+                    .background(Cinema.velvet, in: Circle())
+                    .overlay { Circle().stroke(.white.opacity(0.28)) }
             }.accessibilityLabel(session.finished ? "Replay" : (playing ? "Pause" : "Play"))
             skipButton(skip)
         }.font(.title2.bold()).foregroundStyle(.white).shadow(radius: 5)
@@ -385,7 +386,7 @@ struct FullPlayer: View {
             timeLabel(elapsed).font(.caption.bold().monospacedDigit())
         }
         .padding(5).background(.black.opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).stroke(.indigo, lineWidth: 2) }
+        .overlay { RoundedRectangle(cornerRadius: 12).stroke(Cinema.beam, lineWidth: 1.5) }
         .shadow(radius: 10)
         .allowsHitTesting(false)
     }
@@ -399,8 +400,8 @@ struct FullPlayer: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.24)).frame(height: 5)
                     Capsule().fill(.white.opacity(0.42)).frame(width: width * CGFloat(buffered), height: 5)
-                    Capsule().fill(Color(red: 0.72, green: 0.57, blue: 1)).frame(width: x, height: 5)
-                    Circle().fill(.white).frame(width: 15, height: 15).offset(x: x - 7.5)
+                    Capsule().fill(Cinema.beam).frame(width: x, height: 5)
+                    Circle().fill(Cinema.gold).frame(width: 15, height: 15).offset(x: x - 7.5)
                 }
                 .frame(width: width, height: 36)
                 .contentShape(Rectangle())
@@ -434,7 +435,7 @@ struct FullPlayer: View {
         VStack(spacing: 0) {
             HStack {
                 Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).frame(width: 44, height: 44)
-                Text(movie.title).font(.headline).lineLimit(1)
+                Text(movie.title).font(.system(.headline, design: .rounded)).lineLimit(1)
                 Spacer()
                 Button("From start") { Task { await session.seek(0) } }.font(.caption)
                 Button(fill ? "Fit" : "Fill", systemImage: fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
@@ -450,7 +451,7 @@ struct FullPlayer: View {
                 controls
             }
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(Cinema.silver)
         .background {
             LinearGradient(colors: [.black.opacity(0.85), .clear, .black.opacity(0.86)],
                            startPoint: .top, endPoint: .bottom).ignoresSafeArea().allowsHitTesting(false)

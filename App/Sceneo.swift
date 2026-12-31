@@ -115,10 +115,13 @@ import UniformTypeIdentifiers
         } catch { self.error = "Import failed. Check file access and available space." }
     }
 
-    func save(_ time: Double, _ id: String) {
+    func save(_ time: Double, _ id: String, duration: Double? = nil) {
         guard let catalog else { return }
         do {
             try catalog.save(time, id: id, session: .playback)
+            if !memory, let duration, duration.isFinite, duration > 0 {
+                WatchHistory.shared.checkpoint(id, share: shareID, time: time, duration: duration)
+            }
             if let index = movies.firstIndex(where: { $0.id == id }), movies[index].position != time {
                 movies[index].position = time
             }
@@ -145,14 +148,16 @@ import UniformTypeIdentifiers
 }
 
 @main struct SceneoApp: App {
+    @StateObject private var saved = SavedTitles()
     @StateObject private var index = MediaIndex()
     @StateObject private var shares = SharedFolders()
     @StateObject private var library = Library()
     @StateObject private var preview = Preview()
     var body: some SwiftUI.Scene {
         WindowGroup {
-            Root().environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
-                .preferredColorScheme(.dark).tint(Color(red: 0.70, green: 0.56, blue: 1))
+            Root().environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
+                .preferredColorScheme(.dark).tint(Cinema.lilac)
+                .task(id: shares.items) { await saved.reload(shares.items) }
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
                 .task {
                     if ProcessInfo.processInfo.arguments.contains("--sceneo-smoke") {
@@ -165,14 +170,14 @@ import UniformTypeIdentifiers
 }
 
 enum SectionID: String, CaseIterable, Identifiable {
-    case home = "Home", library = "Library", search = "Search", downloads = "Downloads", settings = "Settings"
+    case home = "Home", library = "Library", search = "Search", saved = "My List", settings = "Settings"
     var id: Self { self }
     var icon: String {
         switch self {
         case .home: return "house"
         case .library: return "film.stack"
         case .search: return "magnifyingglass"
-        case .downloads: return "arrow.down.circle"
+        case .saved: return "bookmark"
         case .settings: return "gearshape"
         }
     }
@@ -236,7 +241,7 @@ struct Root: View {
         let visible = filtered
         return VStack(spacing: 0) {
             if library.movies.isEmpty {
-                List { networkShelf; importButton }
+                List { networkShelf; importButton }.scrollContentBackground(.hidden)
             } else {
                 HStack {
                     Button("Network libraries", systemImage: "folder") { showSources = true }
@@ -256,13 +261,13 @@ struct Root: View {
                 } else {
                     TitleGrid(visible, title: { $0.title }) { movie in
                         NavigationLink { Details(id: movie.id) } label: {
-                            GalleryTile(title: movie.title, icon: nil, url: library.url(movie))
+                            GalleryTile(title: movie.title, icon: nil, url: library.url(movie), favorite: movie.favorite)
                         }
                     }
                 }
             }
         }
-        .background(Color.black.ignoresSafeArea())
+        .background { NightBackdrop() }
         .task(id: autoArtwork ? library.movies.map(\.id) : []) {
             guard autoArtwork else { return }
             _ = await Stills.shared.prepare(library.movies.map { NetworkEntry(url: library.url($0), folder: false) }, using: nil)
@@ -335,7 +340,10 @@ struct Root: View {
     }
 
     private var homePage: some View {
-        WatchShelf(history: .shared, open: { replay = $0 }, browse: { selection = .library })
+        WatchShelf(history: .shared, open: { replay = $0 }, browse: { selection = .library }, choose: { folder in
+            selectFolder(folder, [folder.root])
+            selection = .library
+        })
     }
 
     func page(_ section: SectionID) -> some View {
@@ -371,10 +379,9 @@ struct Root: View {
                             ForEach(AnalysisProfile.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
                         }
                         Text("Scene selection runs on this device. Imported videos are copied into Sceneo and excluded from device backups.")
-                    }
-                case .downloads:
-                    ContentUnavailableView("Downloads unavailable", systemImage: section.icon,
-                        description: Text("To stream without downloading, open Network from Home or Library."))
+                    }.scrollContentBackground(.hidden).background { NightBackdrop() }
+                case .saved:
+                    MyList(open: { replay = $0 })
                 case .search:
                     LibrarySearch(open: selectFolder)
                 default:
@@ -385,8 +392,11 @@ struct Root: View {
                     }
                 }
             }
-            .navigationTitle(section == .home ? "Sceneo" : section.rawValue)
+            .navigationTitle(section == .home ? "" : section.rawValue)
+            .navigationBarTitleDisplayMode(section == .home ? .inline : .large)
+            .toolbarBackground(Cinema.ink, for: .navigationBar, .tabBar)
             .toolbar {
+                if section == .home { ToolbarItem(placement: .principal) { SceneoMark() } }
                 if section == .home || section == .library {
                     ToolbarItem(placement: .topBarLeading) { networkButton }
                     ToolbarItem(placement: .primaryAction) { importButton }
@@ -423,73 +433,148 @@ struct Details: View {
     @Environment(\.scenePhase) var phase
     @AppStorage("automatic") private var automatic = true
 
+    @EnvironmentObject private var saved: SavedTitles
+    @EnvironmentObject private var shares: SharedFolders
+    @State private var still: CGImage?
+
+    private func start(_ movie: Movie, _ url: URL, refresh: Bool = false) {
+        preview.start(url, token: token, title: movie.title, catalog: library.catalog,
+                      stream: stream, refresh: refresh)
+    }
+
+    private func stage(_ movie: Movie, _ url: URL) -> some View {
+        let mine = preview.owner == token
+        return Color.black.aspectRatio(16 / 9, contentMode: .fit)
+            .overlay {
+                if mine, let player = preview.player {
+                    PreviewSurface(player: player)
+                        .accessibilityLabel(preview.muted ? "Muted preview" : "Preview with sound")
+                } else {
+                    ZStack {
+                        if let still { Image(decorative: still, scale: 1).resizable().scaledToFill() }
+                        else if stream == nil { Artwork(url: url) }
+                        else { Dusk() }
+                        Color.black.opacity(0.28)
+                        if mine && preview.selecting { ProgressView("Selecting a scene…") }
+                        else {
+                            Button { start(movie, url) } label: {
+                                Label("Preview", systemImage: "play.fill").font(.subheadline.bold())
+                                    .padding(.horizontal, 18).padding(.vertical, 12)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if mine && (preview.selecting || preview.player != nil) {
+                    HStack(spacing: 4) {
+                        if preview.player != nil {
+                            Button { preview.toggleMute(token) } label: {
+                                Label(preview.muted ? "Unmute preview" : "Mute preview",
+                                      systemImage: preview.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .frame(width: 40, height: 40)
+                            }
+                        }
+                        Button { preview.stop(token) } label: {
+                            Label("Stop preview", systemImage: "xmark").frame(width: 40, height: 40)
+                        }
+                    }.labelStyle(.iconOnly).buttonStyle(.plain).background(.black.opacity(0.65), in: Capsule()).padding(10)
+                }
+            }
+            .modifier(ArtworkFrame(radius: 22))
+            .task(id: id) {
+                if let stream {
+                    let revision = String(id.dropFirst(stream.source.absoluteString.count))
+                    let entry = NetworkEntry(url: stream.source, folder: false, revision: revision)
+                    still = await Stills.shared.savedImage(entry, root: stream.root)
+                }
+            }
+    }
+
+    private func action(_ title: String, _ symbol: String, selected: Bool = false,
+                        run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            VStack(spacing: 8) {
+                Image(systemName: symbol).font(.title3.weight(.medium))
+                    .foregroundStyle(selected ? Cinema.gold : Cinema.silver)
+                Text(title).font(.caption.weight(.medium)).foregroundStyle(Cinema.silver)
+            }.frame(maxWidth: .infinity, minHeight: 68)
+                .background(Cinema.panel, in: RoundedRectangle(cornerRadius: 16))
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func options(_ movie: Movie) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            action("Watchlist", movie.queued ? "bookmark.fill" : "bookmark", selected: movie.queued) {
+                library.update { try $0.queue(id) }
+                if stream != nil { Task { await saved.reload(shares.items) } }
+            }
+            action("Favorite", movie.favorite ? "heart.fill" : "heart", selected: movie.favorite) {
+                library.favorite(movie)
+                if stream != nil { Task { await saved.reload(shares.items) } }
+            }
+            if stream == nil {
+                action("Organize", "folder.badge.plus") {
+                    collection = movie.collection
+                    tags = movie.tags
+                    organizing = true
+                }
+            }
+        }
+        .alert("Organize video", isPresented: $organizing) {
+            TextField("Collection", text: $collection)
+            TextField("Tags", text: $tags)
+            Button("Save") {
+                library.update {
+                    try $0.organize(id, collection: collection.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    tags: tags.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
     var body: some View {
         if let movie = library.movies.first(where: { $0.id == id }) {
             let url = stream?.playbackURL ?? library.url(movie)
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Color.black.aspectRatio(16/9, contentMode: .fit).overlay {
-                        if preview.owner == token, let player = preview.player {
-                            PreviewSurface(player: player).accessibilityLabel(preview.muted ? "Muted preview" : "Preview with sound")
-                        } else {
-                            Text(preview.owner == token ? preview.message : "Sceneo").foregroundStyle(.white)
-                        }
-                    }.clipShape(RoundedRectangle(cornerRadius: 16))
-                    if stream != nil { Label("Streaming from SMB", systemImage: "network").font(.caption.bold()).foregroundStyle(.secondary) }
-                    Text(movie.title).font(.title.bold())
+                VStack(alignment: .leading, spacing: 18) {
+                    stage(movie, url)
+                    if preview.owner == token && !preview.selecting && preview.player == nil && !preview.message.isEmpty {
+                        Text(preview.message).font(.footnote).foregroundStyle(Cinema.silver)
+                    }
+                    HStack {
+                        Label(stream == nil ? "On device" : (stream?.root.lastPathComponent ?? "SMB"),
+                              systemImage: stream == nil ? "internaldrive" : "network")
+                        if movie.watched { Label("Watched", systemImage: "checkmark.circle.fill") }
+                    }.font(.caption.bold()).foregroundStyle(Cinema.gold)
+                    Text(movie.title).font(.system(.title, design: .rounded, weight: .bold)).textSelection(.enabled)
+                    if !movie.collection.isEmpty || !movie.tags.isEmpty {
+                        Text([movie.collection, movie.tags].filter { !$0.isEmpty }.joined(separator: "  ·  "))
+                            .font(.subheadline).foregroundStyle(Cinema.silver)
+                    }
                     Button {
                         preview.stop()
                         playing = true
                     } label: {
-                        Label(movie.position > 0 ? "Resume" : "Play", systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
-                    }.buttonStyle(.borderedProminent).controlSize(.large)
-                    if stream == nil {
-                    Button {
-                        library.favorite(movie)
-                    } label: {
-                        Label(movie.favorite ? "Remove from favorites" : "Add to favorites",
-                              systemImage: movie.favorite ? "heart.fill" : "heart")
-                    }
-                    Button(movie.queued ? "Remove from watchlist" : "Add to watchlist") {
-                        library.update { try $0.queue(id) }
-                    }
-                    Button(movie.watched ? "Mark unwatched" : "Mark watched and clear progress") {
-                        library.update { try $0.watched(!movie.watched, id: id) }
-                    }
-                    Button("Edit collection and tags") {
-                        collection = movie.collection
-                        tags = movie.tags
-                        organizing = true
-                    }
-                    .alert("Organize video", isPresented: $organizing) {
-                        TextField("Collection", text: $collection)
-                        TextField("Tags", text: $tags)
-                        Button("Save") {
-                            library.update {
-                                try $0.organize(id, collection: collection.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                tags: tags.trimmingCharacters(in: .whitespacesAndNewlines))
+                        HStack {
+                            Label(movie.position > 0 ? "Resume" : "Play", systemImage: "play.fill")
+                            if movie.position > 0 {
+                                Text(Duration.seconds(movie.position).formatted(.time(pattern: .hourMinuteSecond)))
+                                    .font(.callout.monospacedDigit())
                             }
-                        }
-                        Button("Cancel", role: .cancel) {}
-                    }
-                    }
-                    if preview.owner == token && (preview.player != nil || preview.selecting) {
-                        if preview.player != nil {
-                            Button {
-                                preview.toggleMute(token)
-                            } label: {
-                                Label(preview.muted ? "Unmute preview" : "Mute preview",
-                                      systemImage: preview.muted ? "speaker.wave.2" : "speaker.slash")
-                            }
-                        }
-                        Button("Stop preview") { preview.stop(token) }
-                    } else {
-                        Button("Preview scene") { preview.start(url, token: token, title: movie.title, catalog: library.catalog, stream: stream) }
-                        if stream == nil { Button("Reanalyze video") { preview.start(url, token: token, title: movie.title, catalog: library.catalog, stream: stream, refresh: true) } }
-                    }
+                        }.frame(maxWidth: .infinity)
+                    }.buttonStyle(CinemaButton())
+                    options(movie)
                     if stream == nil {
-                    Button("Remove from Sceneo", role: .destructive) { removing = true }
+                        Menu {
+                            Button(movie.watched ? "Mark unwatched" : "Mark watched and clear progress") {
+                                library.update { try $0.watched(!movie.watched, id: id) }
+                            }
+                            Button("Reanalyze video", systemImage: "wand.and.stars") { start(movie, url, refresh: true) }
+                            Button("Remove from Sceneo", role: .destructive) { removing = true }
+                        } label: { Label("More options", systemImage: "ellipsis.circle").padding(.vertical, 8) }
                         .confirmationDialog("Remove this imported copy?", isPresented: $removing, titleVisibility: .visible) {
                             Button("Remove copy and progress", role: .destructive) {
                                 preview.stop(token)
@@ -501,10 +586,12 @@ struct Details: View {
                             Text("This deletes the Sceneo copy, bookmarks and progress. The original in Files stays where it is.")
                         }
                     }
-                }.padding()
+                }.frame(maxWidth: 760).padding(18).frame(maxWidth: .infinity)
             }
+            .background { NightBackdrop() }
+            .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                if !opened && automatic && phase == .active { preview.start(url, token: token, title: movie.title, catalog: library.catalog, stream: stream) }
+                if !opened && automatic && phase == .active { start(movie, url) }
                 opened = true
             }
             .onChange(of: phase) { _, value in if value != .active { preview.stop(token) } }

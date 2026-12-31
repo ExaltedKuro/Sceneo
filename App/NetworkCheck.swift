@@ -197,6 +197,15 @@ import AVFoundation
                             try await Task.sleep(for: .milliseconds(100))
                         }
                         guard await Stills.shared.frame(card.poster, poster: true) != nil else { errors.append(stage); continue }
+                        stage = "SMB saved shelf"
+                        memory.favorite(movie)
+                        memory.update { try $0.queue(movie.id) }
+                        let shelf = SavedTitles()
+                        await shelf.reload([saved])
+                        guard let pick = shelf.remote.first, pick.remote == url, pick.movie.favorite, pick.movie.queued,
+                              let savedTime = card.position, savedTime >= 6, let length = card.duration, length >= savedTime else {
+                            errors.append(stage); continue
+                        }
                         stage = "SMB resume after reopening"
                         let reopened = try await server.open(url)
                         let record = try Library(share: saved).networkMovie(id: reopened.mediaID, title: reopened.title)

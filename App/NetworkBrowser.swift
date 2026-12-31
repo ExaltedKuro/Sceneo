@@ -124,7 +124,7 @@ struct NetworkBrowser: View {
                 }.id(search)
             }
         }
-        .background(Color.black.ignoresSafeArea())
+        .background { NightBackdrop() }
         .task(id: search.isEmpty) {
             nested = []
             searching = !search.isEmpty
@@ -221,7 +221,7 @@ struct NetworkBrowser: View {
             }
         }
         .preferredColorScheme(.dark)
-        .tint(Color(red: 0.70, green: 0.56, blue: 1))
+        .tint(Cinema.lilac)
     }
 
     nonisolated static func isVideo(_ url: URL) -> Bool {
