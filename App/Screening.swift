@@ -244,10 +244,11 @@ private struct CompatibilityPlayer: View {
             if visible || failed || ended { Color.black.opacity(0.38).ignoresSafeArea().allowsHitTesting(false) }
             GeometryReader { proxy in
                 Color.clear.contentShape(Rectangle()).onTapGesture { visible.toggle() }
-                    .modifier(PlayerSwipes(width: proxy.size.width, level: { Float(player.audio.volume) / 100 },
+                    .modifier(PlayerSwipes(width: proxy.size.width, level: { Float(player.audio?.volume ?? 100) / 100 },
                         change: { value in
-                            player.audio.isMuted = false
-                            player.audio.volume = Int32(value * 100)
+                            guard let audio = player.audio else { return }
+                            audio.isMuted = false
+                            audio.volume = Int32(value * 100)
                             volumeNotice = "Volume \(Int(value * 100))%"
                         }, close: close))
             }.ignoresSafeArea()
