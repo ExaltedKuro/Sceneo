@@ -18,6 +18,7 @@ import Foundation
     private var group: AVMediaSelectionGroup?
     private var options: [AVMediaSelectionOption] = []
     private var movieID: String?
+    private var assetDuration: Double = .nan
     private var network: NetworkStream?
     private weak var library: Library?
     private var observers = Set<AnyCancellable>()
@@ -62,7 +63,19 @@ import Foundation
                 }
             }
             await captions.connect(player: player, item: item, id: movie.id, catalog: library.catalog, language: subtitleLanguage)
-            guard !Task.isCancelled, player.currentItem === item else { return }
+            // Asset metadata can arrive before the network player item accepts seeks.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+            while item.status == .unknown {
+                guard player.currentItem === item, failure == nil, !Task.isCancelled else { return }
+                if ContinuousClock.now >= deadline {
+                    fail("The video took too long to open. Check your connection and retry.")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            guard !Task.isCancelled, player.currentItem === item, failure == nil else { return }
+            guard item.status == .readyToPlay else { fail("The video could not be loaded."); return }
+            assetDuration = duration.seconds
             let start = PlaybackPolicy.resume(movie.position, duration: duration.seconds)
             if start > 0 {
                 let ok = await player.seek(to: CMTime(seconds: start, preferredTimescale: 600),
@@ -116,12 +129,13 @@ import Foundation
 
     @discardableResult
     func seek(_ seconds: Double) async -> Bool {
-        guard ready, let item = player.currentItem,
-              let target = PlaybackPolicy.target(seconds, duration: item.duration.seconds) else { return false }
+        guard ready, let item = player.currentItem, item.status == .readyToPlay else { return false }
+        let duration = playbackDuration(item)
+        guard let target = PlaybackPolicy.target(seconds, duration: duration) else { return false }
         let ok = await player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                                    toleranceBefore: .zero, toleranceAfter: .zero)
         guard ok, player.currentItem === item else { return false }
-        finished = target >= item.duration.seconds
+        finished = target >= duration
         captions.refresh()
         return true
     }
@@ -130,11 +144,17 @@ import Foundation
         if await seek(0) { player.play() }
     }
 
+    private func playbackDuration(_ item: AVPlayerItem) -> Double {
+        let seconds = item.duration.seconds
+        return seconds.isFinite && seconds > 0 ? seconds : assetDuration
+    }
+
     func checkpoint() {
         guard ready, let id = movieID, let item = player.currentItem else { return }
         let time = player.currentTime().seconds
-        guard time.isFinite, time >= 0, item.duration.seconds.isFinite else { return }
-        library?.save(time >= item.duration.seconds - 0.1 ? 0 : time, id)
+        let duration = playbackDuration(item)
+        guard time.isFinite, time >= 0, duration.isFinite, duration > 0 else { return }
+        library?.save(time >= duration - 0.1 ? 0 : time, id)
     }
 
     private func observe(_ item: AVPlayerItem) {
@@ -223,6 +243,7 @@ import Foundation
         player.replaceCurrentItem(with: nil)
         network?.cancel()
         network = nil
+        assetDuration = .nan
         options = []
         tracks = []
         selected = nil

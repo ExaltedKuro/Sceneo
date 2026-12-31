@@ -72,7 +72,11 @@ import AVFoundation
                     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
                     item.add(output)
                     defer { item.remove(output) }
-                    guard await player.seek(6) else { errors.append(stage); continue }
+                    guard item.status == .readyToPlay else { errors.append(stage + " premature readiness"); continue }
+                    guard await player.seek(6) else {
+                        errors.append(stage + " status=\(item.status.rawValue) duration=\(item.duration.seconds)")
+                        continue
+                    }
                     player.player.play()
                     var decoded = false
                     for _ in 0..<80 {
