@@ -4,6 +4,8 @@ archiveVersion = 1;
 classes = {};
 objectVersion = 56;
 objects = {
+BBBBBBBBBBBBBBBBBBBBBB33 = { isa = PBXBuildFile; productRef = BBBBBBBBBBBBBBBBBBBBBB31; settings = { ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy); }; };
+BBBBBBBBBBBBBBBBBBBBBB34 = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 10; files = (BBBBBBBBBBBBBBBBBBBBBB33); name = "Embed Frameworks"; runOnlyForDeploymentPostprocessing = 0; };
 BBBBBBBBBBBBBBBBBBBBBB10 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/NetworkPolicy.swift"; sourceTree = "<group>"; };
 BBBBBBBBBBBBBBBBBBBBBB20 = { isa = PBXBuildFile; fileRef = BBBBBBBBBBBBBBBBBBBBBB10; };
 BBBBBBBBBBBBBBBBBBBBBB11 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/NetworkStream.swift"; sourceTree = "<group>"; };
@@ -39,7 +41,7 @@ AAAAAAAAAAAAAAAAAAAAAAA1 = { isa = PBXProject; packageReferences = (BBBBBBBBBBBB
 AAAAAAAAAAAAAAAAAAAAAAA2 = { isa = PBXGroup; children = (BBBBBBBBBBBBBBBBBBBBBB10, BBBBBBBBBBBBBBBBBBBBBB11, BBBBBBBBBBBBBBBBBBBBBB12, BBBBBBBBBBBBBBBBBBBBBB13, AAAAAAAAAAAAAAAAAAAAAA18, AAAAAAAAAAAAAAAAAAAAAA19, AAAAAAAAAAAAAAAAAAAAAA16, AAAAAAAAAAAAAAAAAAAAAA17, AAAAAAAAAAAAAAAAAAAAAA15, AAAAAAAAAAAAAAAAAAAAAA14, AAAAAAAAAAAAAAAAAAAAAA10, AAAAAAAAAAAAAAAAAAAAAA11, AAAAAAAAAAAAAAAAAAAAAA12, AAAAAAAAAAAAAAAAAAAAAA13, AAAAAAAAAAAAAAAAAAAAAAA3); sourceTree = "<group>"; };
 AAAAAAAAAAAAAAAAAAAAAAA3 = { isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAAA4); name = Products; sourceTree = "<group>"; };
 AAAAAAAAAAAAAAAAAAAAAAA4 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Sceneo.app; sourceTree = BUILT_PRODUCTS_DIR; };
-AAAAAAAAAAAAAAAAAAAAAAA5 = { isa = PBXNativeTarget; packageProductDependencies = (BBBBBBBBBBBBBBBBBBBBBB31); buildConfigurationList = AAAAAAAAAAAAAAAAAAAAAA42; buildPhases = (AAAAAAAAAAAAAAAAAAAAAAA6, AAAAAAAAAAAAAAAAAAAAAAA7, AAAAAAAAAAAAAAAAAAAAAAA8); buildRules = (); dependencies = (); name = Sceneo; productName = Sceneo; productReference = AAAAAAAAAAAAAAAAAAAAAAA4; productType = "com.apple.product-type.application"; };
+AAAAAAAAAAAAAAAAAAAAAAA5 = { isa = PBXNativeTarget; packageProductDependencies = (BBBBBBBBBBBBBBBBBBBBBB31); buildConfigurationList = AAAAAAAAAAAAAAAAAAAAAA42; buildPhases = (AAAAAAAAAAAAAAAAAAAAAAA6, AAAAAAAAAAAAAAAAAAAAAAA7, AAAAAAAAAAAAAAAAAAAAAAA8, BBBBBBBBBBBBBBBBBBBBBB34); buildRules = (); dependencies = (); name = Sceneo; productName = Sceneo; productReference = AAAAAAAAAAAAAAAAAAAAAAA4; productType = "com.apple.product-type.application"; };
 AAAAAAAAAAAAAAAAAAAAAAA6 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (BBBBBBBBBBBBBBBBBBBBBB20, BBBBBBBBBBBBBBBBBBBBBB21, BBBBBBBBBBBBBBBBBBBBBB22, BBBBBBBBBBBBBBBBBBBBBB23, AAAAAAAAAAAAAAAAAAAAAA28, AAAAAAAAAAAAAAAAAAAAAA29, AAAAAAAAAAAAAAAAAAAAAA26, AAAAAAAAAAAAAAAAAAAAAA27, AAAAAAAAAAAAAAAAAAAAAA25, AAAAAAAAAAAAAAAAAAAAAA24, AAAAAAAAAAAAAAAAAAAAAA20, AAAAAAAAAAAAAAAAAAAAAA21, AAAAAAAAAAAAAAAAAAAAAA22, AAAAAAAAAAAAAAAAAAAAAA23); runOnlyForDeploymentPostprocessing = 0; };
 AAAAAAAAAAAAAAAAAAAAAAA7 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (BBBBBBBBBBBBBBBBBBBBBB32); runOnlyForDeploymentPostprocessing = 0; };
 AAAAAAAAAAAAAAAAAAAAAAA8 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
@@ -47,6 +49,7 @@ AAAAAAAAAAAAAAAAAAAAAA30 = { isa = XCBuildConfiguration; buildSettings = { SDKRO
 AAAAAAAAAAAAAAAAAAAAAA31 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
 AAAAAAAAAAAAAAAAAAAAAA32 = { isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA30, AAAAAAAAAAAAAAAAAAAAAA31); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 AAAAAAAAAAAAAAAAAAAAAA40 = { isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic;
+LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 SWIFT_OBJC_BRIDGING_HEADER = "Signal/include/SceneoSignal.h";
 HEADER_SEARCH_PATHS = "$(SRCROOT)/Signal/include";
 GENERATE_INFOPLIST_FILE = YES;
@@ -61,6 +64,7 @@ TARGETED_DEVICE_FAMILY = "1,2";
 MARKETING_VERSION = 0.1;
 CURRENT_PROJECT_VERSION = 1; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
 AAAAAAAAAAAAAAAAAAAAAA41 = { isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic;
+LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 SWIFT_OBJC_BRIDGING_HEADER = "Signal/include/SceneoSignal.h";
 HEADER_SEARCH_PATHS = "$(SRCROOT)/Signal/include";
 GENERATE_INFOPLIST_FILE = YES;
