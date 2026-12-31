@@ -282,6 +282,27 @@ import Foundation
             library.favorite(saved)
             library.update { try $0.queue(saved.id) }
             guard let pick = try db.savedTitles().first(where: { $0.id == saved.id }), pick.favorite, pick.queued else { return }
+            stage = "smart collections and private playback"
+            let card = LibraryVideo(id: saved.id, title: "Winter", source: "On device", added: Date(), movie: pick)
+            guard SmartRule(query: "winter snow -trailer", state: "Favorites").includes(card, labels: "snow"),
+                  !SmartRule(query: "-winter").includes(card, labels: "") else { return }
+            let previous = WatchHistory.shared.items
+            UserDefaults.standard.set(true, forKey: "privatePlayback")
+            library.recordPlayback(saved.id, stream: nil)
+            UserDefaults.standard.removeObject(forKey: "privatePlayback")
+            guard previous == WatchHistory.shared.items else { return }
+            stage = "transfer matching and bookmark merge"
+            let keys = try await Transfer.keys(library)
+            let snapshot = try Transfer.make(library, keys: keys)
+            let exported = URL.temporaryDirectory.appending(path: UUID().uuidString + ".json")
+            defer { try? FileManager.default.removeItem(at: exported) }
+            try JSONEncoder().encode(snapshot).write(to: exported)
+            let received = try Transfer.read(exported)
+            let originalMarks = try db.bookmarks(saved.id).count
+            library.favorite(pick)
+            guard try received.apply(library, keys: keys) > 0,
+                  try db.movie(id: saved.id)?.favorite == true,
+                  try db.bookmarks(saved.id).count == originalMarks else { return }
             await capture("Home")
             stage = "preview details"
             guard let duration = await PreviewMedia(copy, stream: nil).runtime(), abs(duration - 12) < 0.25 else { return }

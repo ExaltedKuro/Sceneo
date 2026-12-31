@@ -348,7 +348,7 @@ struct WatchShelf: View {
                                     .background(Cinema.purple.opacity(0.22), in: RoundedRectangle(cornerRadius: 13))
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(folder.title).font(.headline).lineLimit(1)
-                                    Text("SMB").font(.caption2.bold()).tracking(1.5).foregroundStyle(Cinema.silver)
+                                    Text(folder.kind.rawValue).font(.caption2.bold()).tracking(1.5).foregroundStyle(Cinema.silver)
                                 }
                                 Spacer(minLength: 4)
                                 Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Cinema.lilac)
@@ -581,7 +581,7 @@ struct FolderShelf: View {
                             .background(Cinema.purple.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(folder.title).font(.headline).foregroundStyle(.primary)
-                            Text("SMB · \(folder.root.host ?? "Server")").font(.caption).foregroundStyle(.secondary)
+                            Text("\(folder.kind.rawValue) · \(folder.root.host ?? "Server")").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)

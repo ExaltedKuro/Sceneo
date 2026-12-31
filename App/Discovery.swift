@@ -222,7 +222,7 @@ struct LibraryHit: Identifiable {
                     else {
                         let login = await shares.login(folder)
                         if folder.needsLogin && login == nil { throw NetworkProblem.permission }
-                        server = try NetworkConnection(address: folder.root.absoluteString, kind: .smb,
+                        server = try NetworkConnection(address: folder.root.absoluteString, kind: folder.kind,
                             user: login?.user ?? "", password: login?.password ?? "")
                         try await server.connect(encrypted: folder.encrypted)
                     }
@@ -377,6 +377,33 @@ struct VideoDestination: View {
     }
 }
 
+struct SmartRule: Codable, Identifiable {
+    var id = UUID()
+    var name = ""
+    var query = ""
+    var source = "All"
+    var state = "Any status"
+
+    func includes(_ item: LibraryVideo, labels: String) -> Bool {
+        let kind = item.movie != nil ? "Device" : (item.folder?.kind == .smb ? "SMB" : "Cloud")
+        guard source == "All" || kind == source else { return false }
+        switch state {
+        case "Favorites": guard item.movie?.favorite == true else { return false }
+        case "Watchlist": guard item.movie?.queued == true else { return false }
+        case "Unwatched": guard item.movie?.watched == false && item.movie?.position == 0 else { return false }
+        case "In progress": guard (item.movie?.position ?? 0) > 0 else { return false }
+        default: break
+        }
+        let metadata = [item.title, item.source, item.movie?.collection ?? "", item.movie?.tags ?? "",
+                        item.path?.parts.joined(separator: " ") ?? "", labels].joined(separator: " ")
+        return query.split(whereSeparator: { $0.isWhitespace }).allSatisfy { word in
+            word.hasPrefix("-") && word.count > 1
+                ? !metadata.localizedStandardContains(String(word.dropFirst()))
+                : metadata.localizedStandardContains(String(word))
+        }
+    }
+}
+
 struct AllVideos: View {
     @EnvironmentObject private var index: MediaIndex
     @EnvironmentObject private var library: Library
@@ -385,15 +412,50 @@ struct AllVideos: View {
     @State private var selected: LibraryVideo?
     @State private var query = ""
     @State private var source = "All"
+    @State private var state = "Any status"
+    @State private var naming = false
+    @State private var name = ""
+    @ObservedObject private var vision = VisualIndex.shared
+    @AppStorage("smartRules") private var encoded = Data()
+
+    private var rules: [SmartRule] { (try? JSONDecoder().decode([SmartRule].self, from: encoded)) ?? [] }
+
+    private var collections: some View {
+        Menu {
+            Picker("On-device status", selection: $state) {
+                ForEach(["Any status", "Favorites", "Watchlist", "Unwatched", "In progress"], id: \.self) { Text($0) }
+            }
+            Button("Save smart collection") { name = ""; naming = true }
+            Button("Clear filters") { state = "Any status"; source = "All"; query = "" }
+            ForEach(rules) { rule in
+                Menu(rule.name) {
+                    Button("Apply") { state = rule.state; source = rule.source; query = rule.query }
+                    Button("Delete", role: .destructive) {
+                        if let data = try? JSONEncoder().encode(rules.filter { $0.id != rule.id }) { encoded = data }
+                    }
+                }
+            }
+        } label: { Image(systemName: state == "Any status" ? "folder.badge.gearshape" : "line.3.horizontal.decrease.circle.fill") }
+        .accessibilityLabel("Smart collections and filters")
+        .alert("New smart collection", isPresented: $naming) {
+            TextField("Name", text: $name)
+            Button("Save") {
+                let rule = SmartRule(name: name, query: query, source: source, state: state)
+                if let data = try? JSONEncoder().encode([rule] + rules) { encoded = data }
+            }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Save the current filters. Use a minus sign to exclude a word, like -trailer.") }
+    }
 
     var body: some View {
+        let rule = SmartRule(query: query, source: source, state: state)
         let rows = index.videos(library.movies, shares: shares.items, links: cloud.links).filter { item in
-            let kind = item.movie != nil ? "Device" : (item.folder != nil ? "SMB" : "Cloud")
-            return (source == "All" || kind == source) && (query.isEmpty || (item.title + " " + item.source).localizedStandardContains(query))
+            rule.includes(item, labels: vision.words[item.movie?.id ?? ""] ?? "")
         }
         VStack(spacing: 8) {
             HStack {
                 TextField("Filter videos", text: $query).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                collections
                 Menu(source) {
                     Picker("Source", selection: $source) {
                         ForEach(["All", "Device", "SMB", "Cloud"], id: \.self) { Text($0) }
@@ -425,6 +487,7 @@ struct AllVideos: View {
 }
 
 struct LibrarySearch: View {
+    @ObservedObject private var vision = VisualIndex.shared
     @EnvironmentObject private var index: MediaIndex
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var shares: SharedFolders
@@ -448,7 +511,7 @@ struct LibrarySearch: View {
             (index.rows[link.id] ?? []).filter { !terms.isEmpty && matches($0.title, terms) }.map { (link, $0) }
         }
         let folders = roots + remote.filter { $0.entry.folder }
-        let local = library.movies.filter { matches([$0.title, $0.collection, $0.tags].joined(separator: " "), terms) }
+        let local = library.movies.filter { matches([$0.title, $0.collection, $0.tags, vision.words[$0.id] ?? ""].joined(separator: " "), terms) }
         let videos = remote.filter { !$0.entry.folder }
         List {
             CloudLinks(filter: query)
@@ -558,7 +621,7 @@ struct ViewingSettings: View {
         }
         Section {
             Toggle("Refresh saved libraries on launch", isOn: $autoIndex)
-            Text("Refresh reads folder listings from saved SMB and Files locations. Cloud previews are saved when you open videos.").font(.caption)
+            Text("Refresh reads folder listings from saved SMB, HTTPS WebDAV and Files locations. Cloud previews are saved when you open videos.").font(.caption)
             Toggle("Prepare whole folders on open", isOn: $automatic)
             if index.running {
                 Button("Stop scan") { index.cancel() }

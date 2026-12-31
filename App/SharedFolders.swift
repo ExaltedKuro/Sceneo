@@ -9,6 +9,7 @@ struct SharedFolder: Codable, Identifiable, Hashable {
     let needsLogin: Bool
     let remembered: Bool
 
+    var kind: SourceKind { root.scheme?.lowercased() == "https" ? .dav : .smb }
     var title: String { label.isEmpty ? root.lastPathComponent : label }
 
     static var base: URL { URL.applicationSupportDirectory.appending(path: "Sceneo/Shares") }
@@ -100,7 +101,7 @@ enum ShareError: LocalizedError {
     // Only called after the server has returned a valid folder listing.
     func save(root: URL, label: String, encrypted: Bool, user: String, password: String,
               remember: Bool) throws -> SharedFolder {
-        guard root.scheme == "smb", root.user == nil, root.password == nil,
+        guard ["smb", "https"].contains(root.scheme?.lowercased() ?? ""), root.user == nil, root.password == nil,
               root.query == nil, root.fragment == nil else { throw NetworkProblem.address }
         let old = items.first { $0.root == root }
         let id = old?.id ?? UUID()

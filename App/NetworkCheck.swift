@@ -110,6 +110,10 @@ import AVFoundation
                           try await stream.read(130..<259) == reference.subdata(in: 130..<259),
                           try await stream.read((stream.length - 32)..<stream.length) == reference.suffix(32)
                     else { errors.append(stage); continue }
+                    stage = name + " offline copy"
+                    let staged = try await OfflineStore.stage(stream.previewStream()) { _ in }
+                    defer { try? FileManager.default.removeItem(at: staged) }
+                    guard try Data(contentsOf: staged) == reference else { errors.append(stage); continue }
                     stage = name + " runtime"
                     let media = PreviewMedia(stream.playbackURL, stream: stream)
                     guard let duration = await media.runtime(), abs(duration - 12) < 0.25 else { errors.append(stage); continue }

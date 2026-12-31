@@ -230,6 +230,13 @@ struct CloudHub: View {
             List {
                 if let error = cloud.error { Text(error).foregroundStyle(Cinema.gold) }
                 CloudLinks()
+                Section("Direct sign-in") {
+                    NavigationLink {
+                        NetworkBrowser(source: .dav, onFolder: { _, _ in })
+                    } label: {
+                        Label("Nextcloud or HTTPS WebDAV", systemImage: "cloud.badge.key.fill")
+                    }
+                }
                 Section {
                     ForEach(CloudProvider.allCases) { provider in
                         NavigationLink {

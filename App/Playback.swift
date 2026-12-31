@@ -243,6 +243,12 @@ struct PreviewSurface: UIViewRepresentable {
 
 struct FullPlayer: View {
     @StateObject private var frames = ScrubFrames()
+    @State private var locked = false
+    @State private var zoom: CGFloat = 1
+    @State private var startZoom: CGFloat = 1
+    @State private var loopStart: Double?
+    @State private var loopEnd: Double?
+    @State private var sleepUntil: Date?
     @State private var buffered = 0.0
     @State private var waiting = false
     @State private var waitingSince: Date?
@@ -270,7 +276,7 @@ struct FullPlayer: View {
     private var controls: some View {
         HStack(spacing: 15) {
             Menu {
-                ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { value in
+                ForEach([Float(0.25), 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4], id: \.self) { value in
                     Button("\(value.formatted())×") {
                         session.setSpeed(value)
                     }
@@ -455,7 +461,29 @@ struct FullPlayer: View {
                 Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).frame(width: 44, height: 44)
                 Text(movie.title).font(.system(.headline, design: .rounded)).lineLimit(1)
                 Spacer()
-                Button("From start") { Task { await session.seek(0) } }.font(.caption)
+                Menu {
+                    Button("Play from start") { Task { await session.seek(0) } }
+                    Button("Lock controls", systemImage: "lock") { locked = true }
+                    Button("Reset zoom") { zoom = 1; startZoom = 1; fill = false }
+                    Menu("Sleep timer") {
+                        ForEach([5, 15, 30, 45, 60], id: \.self) { minutes in
+                            Button("\(minutes) minutes") { sleepUntil = Date().addingTimeInterval(Double(minutes * 60)) }
+                        }
+                        if let sleepUntil {
+                            Button("Cancel timer · " + sleepUntil.formatted(date: .omitted, time: .shortened)) { self.sleepUntil = nil }
+                        }
+                    }
+                    Button("Set loop start") { loopStart = elapsed; loopEnd = nil }
+                    if let loopStart {
+                        Button("End loop here") { loopEnd = elapsed }.disabled(elapsed < loopStart + 0.5)
+                        Button("Clear A–B loop") { self.loopStart = nil; loopEnd = nil }
+                    }
+                    Button("Previous frame") { session.player.pause(); session.player.currentItem?.step(byCount: -1) }
+                    Button("Next frame") { session.player.pause(); session.player.currentItem?.step(byCount: 1) }
+                } label: {
+                    Image(systemName: loopEnd != nil ? "repeat" : (sleepUntil == nil ? "ellipsis.circle" : "moon.fill"))
+                        .frame(width: 44, height: 44)
+                }.disabled(!session.ready).accessibilityLabel("Playback tools")
                 Button(fill ? "Fit" : "Fill", systemImage: fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
                     fill.toggle()
                     interaction = Date()
@@ -479,7 +507,7 @@ struct FullPlayer: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            PreviewSurface(player: session.player, fill: fill)
+            PreviewSurface(player: session.player, fill: fill).scaleEffect(zoom)
                 .ignoresSafeArea().allowsHitTesting(false)
             CaptionOverlay(captions: session.captions)
                 .padding(.bottom, visible ? 76 : 0)
@@ -487,18 +515,32 @@ struct FullPlayer: View {
                 ContentUnavailableView {
                     Label("Playback stopped", systemImage: "video.slash")
                 } description: { Text(failure) } actions: {
+                    if url.isFileURL { ShareLink(item: url) { Label("Open in another player", systemImage: "square.and.arrow.up") } }
                     Button("Retry") { attempt += 1 }
                     Button("Close") { dismiss() }
                 }
             } else {
-                gestures.ignoresSafeArea()
+                if !locked {
+                    gestures.ignoresSafeArea().simultaneousGesture(MagnifyGesture()
+                        .onChanged { zoom = min(4, max(1, startZoom * $0.magnification)) }
+                        .onEnded { _ in startZoom = zoom })
+                }
                 if !session.ready { ProgressView("Opening video…") }
                 else if waiting && !scrubbing {
                     ProgressView(session.pendingPosition == nil ? "Buffering…" : "Seeking…")
                         .padding(10).background(.black.opacity(0.72), in: Capsule())
                         .offset(y: visible ? -72 : 0).allowsHitTesting(false)
                 }
-                if visible || !session.ready || voiceOver { chrome }
+                if locked {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button("Unlock", systemImage: "lock.open") { locked = false; visible = true; interaction = Date() }
+                                .padding().background(.ultraThinMaterial, in: Capsule())
+                        }
+                        Spacer()
+                    }.padding()
+                } else if visible || !session.ready || voiceOver { chrome }
                 if !notice.isEmpty {
                     Text(notice).bold().padding(12).background(.ultraThinMaterial, in: Capsule())
                         .offset(y: -62).allowsHitTesting(false)
@@ -510,7 +552,7 @@ struct FullPlayer: View {
         .persistentSystemOverlays(.hidden)
         .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { value in
             let delta = value.translation
-            guard swipeVolume, !scrubbing, abs(delta.height) > abs(delta.width) else { return }
+            guard !locked, swipeVolume, !scrubbing, abs(delta.height) > abs(delta.width) else { return }
             if volumeStart == nil { volumeStart = session.muted ? 0 : session.level }
             if session.muted { session.toggleMute() }
             session.setLevel((volumeStart ?? 0) - Float(delta.height / 240))
@@ -525,6 +567,13 @@ struct FullPlayer: View {
             interaction = Date()
             while !Task.isCancelled {
                 let time = session.pendingPosition ?? session.player.currentTime().seconds
+                if let sleepUntil, Date() >= sleepUntil {
+                    self.sleepUntil = nil
+                    session.player.pause()
+                    locked = false
+                }
+                if let loopStart, let loopEnd, !scrubbing, session.pendingPosition == nil,
+                   time >= loopEnd, session.player.rate > 0 { session.requestPosition(loopStart) }
                 let stalled = session.player.timeControlStatus == .waitingToPlayAtSpecifiedRate || session.pendingPosition != nil
                 if stalled && waitingSince == nil { waitingSince = Date() }
                 if !stalled { waitingSince = nil }

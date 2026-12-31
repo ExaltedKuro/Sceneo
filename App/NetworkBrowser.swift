@@ -28,7 +28,7 @@ struct NetworkBrowser: View {
         self.onFolder = onFolder
         self.close = close
         self.saved = saved
-        _kind = State(initialValue: saved == nil ? source : .smb)
+        _kind = State(initialValue: saved?.kind ?? source)
     }
     @State private var address = ""
     @State private var user = ""
@@ -56,6 +56,8 @@ struct NetworkBrowser: View {
     @State private var nested = [NetworkEntry]()
     @State private var searching = false
 
+    private var persistent: Bool { kind == .smb || (kind == .dav && address.lowercased().hasPrefix("https://")) }
+
     private var setup: some View {
         List {
             Section {
@@ -67,7 +69,7 @@ struct NetworkBrowser: View {
                 TextField(placeholder, text: $address)
                     .keyboardType(.URL).textInputAutocapitalization(.never)
                     .autocorrectionDisabled().disabled(saved != nil)
-                if kind == .smb { TextField("Library name (optional)", text: $label) }
+                if kind != .direct { TextField("Library name (optional)", text: $label) }
             } footer: {
                 Text(kind == .direct ? "Use a direct video file link with byte-range support. Playlists and website links aren’t supported." :
                         "Enter a folder address. Sceneo only lists and reads files.")
@@ -76,8 +78,11 @@ struct NetworkBrowser: View {
                 TextField("Username", text: $user)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 SecureField("Password", text: $password)
+                if persistent { Toggle("Remember sign-in in Keychain", isOn: $remember) }
+                if kind == .dav {
+                    Text("For Nextcloud, paste your Files WebDAV URL and use an app password. HTTPS folders can be saved and indexed. Streaming requires byte ranges.")
+                }
                 if kind == .smb {
-                    Toggle("Remember sign-in in Keychain", isOn: $remember)
                     Toggle("Require SMB 3 encryption", isOn: $encrypted)
                     if !encrypted { Text("This may expose file contents. Only use a trusted network.").foregroundStyle(.orange) }
                 } else if address.lowercased().hasPrefix("http://") {
@@ -87,13 +92,13 @@ struct NetworkBrowser: View {
                 }
             }
             Section {
-                Button(kind == .direct ? "Stream video" : (kind == .smb && saved == nil ? "Add to Library" : "Connect")) { connect() }
+                Button(kind == .direct ? "Stream video" : (persistent && saved == nil ? "Add to Library" : "Connect")) { connect() }
                     .disabled(address.isEmpty)
                 if !ids.isEmpty {
                     Button("Clear network session", role: .destructive) { reset() }
                 }
             } footer: {
-                Text(kind == .smb ? "Sceneo remembers this folder and your progress. Videos stay on the server and stream when opened." : "This session and its progress are temporary.")
+                Text(persistent ? "Sceneo remembers this folder and your progress. Videos stay on the server and stream when opened." : "This session and its progress are temporary.")
             }
         }
     }
@@ -296,7 +301,7 @@ struct NetworkBrowser: View {
                     items = try await server.list(server.root)
                 }
                 try Task.checkCancellation()
-                if kind == .smb {
+                if persistent {
                     if restoring { share = saved }
                     else {
                         share = try shares.save(root: server.root, label: label, encrypted: encrypted,

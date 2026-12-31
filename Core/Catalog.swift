@@ -161,6 +161,17 @@ final class Catalog {
     func toggle(_ id: String) throws {
         try query("UPDATE movies SET favorite=1-favorite WHERE id=?", [id])
     }
+    func transaction(_ body: () throws -> Void) throws {
+        try query("BEGIN IMMEDIATE")
+        do {
+            try body()
+            try query("COMMIT")
+        } catch {
+            try? query("ROLLBACK")
+            throw error
+        }
+    }
+
     func organize(_ id: String, collection: String, tags: String) throws {
         try query("UPDATE organization SET collection=?,tags=? WHERE movie=?", [collection, tags, id])
     }

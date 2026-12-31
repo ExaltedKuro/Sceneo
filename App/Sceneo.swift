@@ -24,7 +24,7 @@ import UniformTypeIdentifiers
     }
 
     func recordPlayback(_ id: String, stream: NetworkStream?) {
-        guard !memory, !network || shareID != nil, let movie = movies.first(where: { $0.id == id }),
+        guard !UserDefaults.standard.bool(forKey: "privatePlayback"), !memory, !network || shareID != nil, let movie = movies.first(where: { $0.id == id }),
               (shareID == nil || cloudItem != nil) == (stream == nil) else { return }
         WatchHistory.shared.record(movie, share: shareID, remote: stream?.source, stream: stream, cloud: cloudItem)
     }
@@ -96,6 +96,22 @@ import UniformTypeIdentifiers
         } catch { self.error = "Could not remove this movie." }
     }
 
+    func adopt(_ staged: URL, title: String) throws {
+        let id = UUID().uuidString + "." + staged.pathExtension
+        guard !network, let catalog, var file = Catalog.importedURL(id, in: folder) else { throw NetworkProblem.response }
+        try FileManager.default.moveItem(at: staged, to: file)
+        do {
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = true
+            try file.setResourceValues(flags)
+            try catalog.add(id: id, title: title)
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+        movies = try catalog.list()
+    }
+
     func add(_ source: URL) async {
         guard let catalog, !importing else { return }
         importing = true
@@ -163,11 +179,18 @@ import UniformTypeIdentifiers
     @StateObject private var saved = SavedTitles()
     @StateObject private var index = MediaIndex()
     @StateObject private var shares = SharedFolders()
-    @StateObject private var library = Library()
+    @StateObject private var library: Library
+    @StateObject private var downloads: OfflineStore
+    init() {
+        let local = Library()
+        _library = StateObject(wrappedValue: local)
+        _downloads = StateObject(wrappedValue: OfflineStore(local))
+    }
     @StateObject private var preview = Preview()
     var body: some SwiftUI.Scene {
         WindowGroup {
-            Root().environmentObject(cloud).environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
+            PrivateScene {
+            Root().environmentObject(downloads).environmentObject(cloud).environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
                 .preferredColorScheme(.dark).tint(Cinema.lilac)
                 .task(id: shares.items) { await saved.reload(shares.items) }
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
@@ -177,6 +200,7 @@ import UniformTypeIdentifiers
                     }
                 }
                 #endif
+            }
         }
     }
 }
@@ -415,6 +439,8 @@ struct Root: View {
                                 ForEach([5,10,15,30,60], id: \.self) { Text("\($0) seconds").tag($0) }
                             }
                         }
+                        PrivacySettings()
+                        NavigationLink("Visual search & device transfer") { DeviceTools() }
                         ViewingSettings()
                         Toggle("Automatic muted previews", isOn: $automatic)
                         Picker("Preview length", selection: $length) {
@@ -657,6 +683,8 @@ struct Details: View {
                             .font(.subheadline).foregroundStyle(Cinema.silver)
                     }
                     playbackAction(movie)
+                    if let stream { OfflineAction(stream: stream) }
+                    else if let external { CloudCopy(url: external) }
                     if !temporary { options(movie) }
                     if stream == nil && external == nil {
                         Menu {

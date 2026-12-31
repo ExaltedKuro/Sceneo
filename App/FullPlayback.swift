@@ -117,7 +117,7 @@ import Foundation
     }
 
     func setSpeed(_ value: Float) {
-        guard value.isFinite, (0.5...2).contains(value) else { return }
+        guard value.isFinite, (0.25...4).contains(value) else { return }
         speed = value
         player.defaultRate = value
         if player.rate > 0 { player.rate = value }
@@ -217,6 +217,7 @@ import Foundation
         let time = player.currentTime().seconds
         let duration = playbackDuration(item)
         guard time.isFinite, time >= 0, duration.isFinite, duration > 0 else { return }
+        guard !UserDefaults.standard.bool(forKey: "privatePlayback") else { return }
         library?.save(time >= duration - 0.1 ? 0 : time, id, duration: duration)
     }
 
@@ -237,7 +238,7 @@ import Foundation
         listen(.AVPlayerItemDidPlayToEndTime, object: item) { model, _ in
             guard model.pendingPosition == nil || model.pendingPosition == model.duration, let id = model.movieID else { return }
             model.finished = true
-            model.library?.update { try $0.watched(true, id: id) }
+            if !UserDefaults.standard.bool(forKey: "privatePlayback") { model.library?.update { try $0.watched(true, id: id) } }
             if model.repeatOne {
                 Task { @MainActor [weak model] in
                     guard let model, model.player.currentItem === item else { return }

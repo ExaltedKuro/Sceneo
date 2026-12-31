@@ -1,0 +1,424 @@
+import SwiftUI
+import LocalAuthentication
+import Vision
+import CryptoKit
+import UniformTypeIdentifiers
+
+@MainActor final class PrivacyState: ObservableObject {
+    @Published private(set) var enabled = UserDefaults.standard.bool(forKey: "screenLock")
+    @Published private(set) var unlocked = !UserDefaults.standard.bool(forKey: "screenLock")
+    @Published var message = ""
+    @Published private(set) var checking = false
+    private var context: LAContext?
+
+    func lock() {
+        context?.invalidate()
+        context = nil
+        if enabled { unlocked = false }
+    }
+
+    func verify(setting: Bool? = nil) async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        let auth = LAContext()
+        context = auth
+        do {
+            guard try await auth.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Access your Sceneo library"),
+                  context === auth else { return }
+            if let setting {
+                UserDefaults.standard.set(setting, forKey: "screenLock")
+                enabled = setting
+            }
+            message = ""
+            unlocked = true
+        } catch { message = "Authentication cancelled or unavailable. Check your device passcode and try again." }
+    }
+}
+
+struct PrivateScene<Content: View>: View {
+    @Environment(\.scenePhase) private var phase
+    @StateObject private var privacy = PrivacyState()
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        Group {
+            if privacy.unlocked { content().environmentObject(privacy) }
+            else {
+                VStack(spacing: 24) {
+                    SceneoMark()
+                    Button("Unlock Sceneo", systemImage: "lock.open") {
+                        Task { await privacy.verify() }
+                    }.buttonStyle(CinemaButton()).disabled(privacy.checking)
+                    Text(privacy.message).font(.footnote)
+                }.padding().frame(maxWidth: .infinity, maxHeight: .infinity).background { NightBackdrop() }
+            }
+        }
+        .onChange(of: phase) { _, next in if next == .background { privacy.lock() } }
+        .background(SnapshotCover(visible: phase != .active && privacy.enabled))
+        .preferredColorScheme(.dark)
+    }
+}
+
+// Presentations can sit above the root view. Cover the host window as well.
+private struct SnapshotCover: UIViewRepresentable {
+    let visible: Bool
+    final class Anchor: UIView {
+        let shield = UIView()
+        var covered = false
+        override func didMoveToWindow() { super.didMoveToWindow(); apply() }
+        func apply() {
+            guard covered, let window else { shield.removeFromSuperview(); return }
+            shield.backgroundColor = .black
+            shield.frame = window.bounds
+            shield.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            window.addSubview(shield)
+        }
+    }
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+    func updateUIView(_ view: Anchor, context: Context) { view.covered = visible; view.apply() }
+    static func dismantleUIView(_ view: Anchor, coordinator: ()) { view.shield.removeFromSuperview() }
+}
+
+@MainActor final class OfflineStore: ObservableObject {
+    @Published private(set) var title = ""
+    @Published private(set) var fraction = 0.0
+    @Published private(set) var busy = false
+    @Published private(set) var message = ""
+    private var job: Task<Void, Never>?
+    private let library: Library
+    init(_ library: Library) { self.library = library }
+
+    func cancel() { job?.cancel() }
+
+    func copy(_ url: URL) async {
+        guard !busy, !library.importing else { return }
+        busy = true
+        title = url.lastPathComponent
+        message = ""
+        fraction = 0
+        defer { busy = false }
+        let before = Set(library.movies.map(\.id))
+        await library.add(url)
+        message = library.movies.contains { !before.contains($0.id) } ? "Saved to On device" : "Copy failed"
+    }
+
+    func start(_ original: NetworkStream) {
+        guard !busy else { return }
+        busy = true
+        title = original.title
+        fraction = 0
+        message = ""
+        let stream = original.previewStream()
+        job = Task {
+            defer { stream.cancel(); busy = false; job = nil }
+            do {
+                let file = try await Self.stage(stream) { value in self.fraction = value }
+                defer { try? FileManager.default.removeItem(at: file) }
+                try Task.checkCancellation()
+                try library.adopt(file, title: stream.title)
+                message = "Saved to On device"
+            } catch {
+                message = Task.isCancelled ? "Download cancelled" : "Save failed. Check available storage and reconnect to the source."
+            }
+        }
+    }
+
+    nonisolated static func stage(_ stream: NetworkStream, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+        let ext = stream.source.pathExtension
+        let url = URL.temporaryDirectory.appending(path: UUID().uuidString).appendingPathExtension(ext)
+        guard stream.length > 0, !ext.isEmpty, ext.count < 16,
+              FileManager.default.createFile(atPath: url.path, contents: nil,
+                 attributes: [.protectionKey: FileProtectionType.complete]) else { throw CocoaError(.fileWriteUnknown) }
+        do {
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            var offset: Int64 = 0
+            while offset < stream.length {
+                try Task.checkCancellation()
+                let end = offset + min(262144, stream.length - offset)
+                let bytes = try await stream.read(offset..<end)
+                guard bytes.count == Int(end - offset) else { throw NetworkProblem.changed }
+                try handle.write(contentsOf: bytes)
+                offset = end
+                if offset == stream.length || offset % 2097152 == 0 {
+                    await progress(Double(offset) / Double(stream.length))
+                }
+            }
+            try handle.synchronize()
+            return url
+        } catch { try? FileManager.default.removeItem(at: url); throw error }
+    }
+}
+
+struct OfflineAction: View {
+    @EnvironmentObject private var downloads: OfflineStore
+    let stream: NetworkStream
+    var body: some View {
+        VStack(spacing: 6) {
+            if downloads.busy {
+                Text(downloads.title).lineLimit(1)
+                ProgressView(value: downloads.fraction)
+                Button("Cancel download", role: .destructive) { downloads.cancel() }
+            } else {
+                Button("Save offline · " + ByteCountFormatter.string(fromByteCount: stream.length, countStyle: .file),
+                       systemImage: "arrow.down.circle") { downloads.start(stream) }
+                if downloads.title == stream.title { Text(downloads.message).font(.caption) }
+            }
+        }
+    }
+}
+
+struct PrivacySettings: View {
+    @EnvironmentObject private var privacy: PrivacyState
+    @EnvironmentObject private var downloads: OfflineStore
+    @AppStorage("privatePlayback") private var incognito = false
+    var body: some View {
+        Section {
+            Toggle("Require device unlock", isOn: Binding(get: { privacy.enabled }, set: { value in
+                Task { await privacy.verify(setting: value) }
+            })).disabled(privacy.checking)
+            if !privacy.message.isEmpty { Text(privacy.message).font(.caption) }
+            Toggle("Private playback", isOn: $incognito)
+        } header: { Text("Privacy") } footer: {
+            Text("Device lock hides Sceneo in the app switcher and locks it in the background. Private playback skips new history, progress and automatic watched marks. Existing records and thumbnails remain.")
+        }
+        if downloads.busy || !downloads.message.isEmpty {
+            Section("Offline copies") {
+                Text(downloads.title)
+                if downloads.busy {
+                    ProgressView(value: downloads.fraction)
+                    Button("Cancel download", role: .destructive) { downloads.cancel() }
+                } else { Text(downloads.message) }
+            }
+        }
+    }
+}
+
+struct CloudCopy: View {
+    @EnvironmentObject private var downloads: OfflineStore
+    let url: URL
+    var body: some View {
+        Button("Keep a local copy", systemImage: "arrow.down.circle") {
+            Task { await downloads.copy(url) }
+        }.disabled(downloads.busy)
+        if downloads.title == url.lastPathComponent { Text(downloads.message).font(.caption) }
+    }
+}
+
+@MainActor final class VisualIndex: ObservableObject {
+    static let shared = VisualIndex()
+    @Published private(set) var words = [String: String]()
+    @Published private(set) var scanning = false
+    @Published var status = ""
+    private let file = SharedFolder.base.appending(path: "visual-labels.json")
+    private var task: Task<Void, Never>?
+
+    init() {
+        if let data = try? Data(contentsOf: file) { words = (try? JSONDecoder().decode([String:String].self, from: data)) ?? [:] }
+    }
+
+    nonisolated static func classify(_ image: CGImage) throws -> String {
+        let request = VNClassifyImageRequest()
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        return (request.results ?? []).filter { $0.confidence >= 0.35 }.prefix(8)
+            .map { $0.identifier.replacingOccurrences(of: "_", with: " ") }.joined(separator: " ")
+    }
+
+    func scan(_ library: Library) {
+        guard !scanning else { return }
+        scanning = true
+        let movies = library.movies
+        task = Task {
+            defer { scanning = false; task = nil }
+            var next = [String: String]()
+            for (i, movie) in movies.enumerated() {
+                if Task.isCancelled { status = "Scan cancelled"; return }
+                status = "Analyzing \(i + 1) of \(movies.count)"
+                if let labels = words[movie.id] { next[movie.id] = labels; continue }
+                if let frame = await Stills.shared.frame(library.url(movie), bulk: true) {
+                    next[movie.id] = await Task.detached(priority: .utility) { try? Self.classify(frame) }.value
+                }
+            }
+            guard !Task.isCancelled else { status = "Scan cancelled"; return }
+            do {
+                try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtection])
+                words = next
+                status = "\(next.values.filter { !$0.isEmpty }.count) videos labeled"
+            } catch { status = "Could not save visual labels" }
+        }
+    }
+
+    func stop() { task?.cancel() }
+
+    func clear() {
+        do {
+            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            words = [:]
+            status = ""
+        } catch { status = "Could not clear labels" }
+    }
+}
+
+// A transfer carries organization and progress only. UUIDs and paths differ across installations.
+struct Transfer: Codable, FileDocument {
+    struct Mark: Codable { let time: Double; let name: String }
+    struct Record: Codable {
+        let key: String
+        let position: Double
+        let favorite: Bool
+        let watched: Bool
+        let queued: Bool
+        let collection: String
+        let tags: String
+        let marks: [Mark]
+    }
+    static var readableContentTypes: [UTType] { [.json] }
+    var version = 1
+    var records: [Record] = []
+    init() {}
+    init(configuration: ReadConfiguration) throws {
+        self = try JSONDecoder().decode(Self.self, from: configuration.file.regularFileContents ?? Data())
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: try JSONEncoder().encode(self))
+    }
+
+    static func fingerprint(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while true {
+            try Task.checkCancellation()
+            guard let part = try handle.read(upToCount: 1048576), !part.isEmpty else { break }
+            hash.update(data: part)
+        }
+        return Data(hash.finalize()).base64EncodedString()
+    }
+
+    static func read(_ url: URL) throws -> Transfer {
+        let grant = url.startAccessingSecurityScopedResource()
+        defer { if grant { url.stopAccessingSecurityScopedResource() } }
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        let limit = 16 * 1024 * 1024
+        let data = try input.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+        let doc = try JSONDecoder().decode(Transfer.self, from: data)
+        guard doc.version == 1, doc.records.count <= 100000,
+              doc.records.allSatisfy({ $0.position.isFinite && $0.position >= 0 && $0.position < 31536000 &&
+                $0.marks.allSatisfy { $0.time.isFinite && $0.time >= 0 && $0.time < 31536000 } }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return doc
+    }
+
+    @MainActor static func keys(_ library: Library) async throws -> [String: String] {
+        let urls = library.movies.map { ($0.id, library.url($0)) }
+        return try await Task.detached(priority: .utility) {
+            var keys = [String: String]()
+            for (id, url) in urls { keys[id] = try fingerprint(url) }
+            return keys
+        }.value
+    }
+
+    @MainActor static func make(_ library: Library, keys: [String:String]) throws -> Transfer {
+        guard let db = library.catalog else { throw Catalog.Failure.database }
+        var transfer = Transfer()
+        for movie in library.movies {
+            guard let key = keys[movie.id] else { continue }
+            let marks = try db.bookmarks(movie.id).map { Mark(time: $0.seconds, name: $0.title) }
+            transfer.records.append(Record(key: key, position: movie.position, favorite: movie.favorite,
+                watched: movie.watched, queued: movie.queued, collection: movie.collection, tags: movie.tags, marks: marks))
+        }
+        return transfer
+    }
+
+    @MainActor func apply(_ library: Library, keys: [String:String]) throws -> Int {
+        guard let db = library.catalog else { throw Catalog.Failure.database }
+        let byKey = Dictionary(records.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        var count = 0
+        try db.transaction {
+            for movie in library.movies {
+                guard let key = keys[movie.id], let record = byKey[key] else { continue }
+                let id = movie.id
+                if movie.favorite != record.favorite { try db.toggle(id) }
+                if movie.queued != record.queued { try db.queue(id) }
+                try db.watched(record.watched, id: id)
+                try db.save(record.position, id: id, session: .playback)
+                try db.organize(id, collection: record.collection, tags: record.tags)
+                var seen = Set(try db.bookmarks(id).map { String($0.seconds) + "|" + $0.title })
+                for mark in record.marks where seen.insert(String(mark.time) + "|" + mark.name).inserted {
+                    try db.bookmark(id, at: mark.time, title: mark.name)
+                }
+                count += 1
+            }
+        }
+        library.movies = try db.list()
+        return count
+    }
+}
+
+struct DeviceTools: View {
+    @EnvironmentObject private var library: Library
+    @ObservedObject private var vision = VisualIndex.shared
+    @State private var transfer = Transfer()
+    @State private var exporting = false
+    @State private var importing = false
+    @State private var confirm = false
+    @State private var busy = false
+    @State private var status = ""
+
+    var body: some View {
+        Form {
+            Section("Visual search") {
+                Text("Analyze a still from each on-device video using Apple Vision. Search for suggested English labels like beach or dog. Frames stay on this device and labels can be inaccurate.")
+                if vision.scanning { Button("Stop scan") { vision.stop() } }
+                else {
+                    Button("Analyze on-device videos") { vision.scan(library) }
+                    Button("Clear visual labels", role: .destructive) { vision.clear() }
+                }
+                if !vision.status.isEmpty { Text(vision.status) }
+            }
+            Section("Transfer between devices") {
+                Text("Export to a private Files location, then import on your other device. The JSON includes labels, bookmark names, favorites and progress for local copies. Videos and account details are excluded. Comparing files reads each video in full.")
+                Button("Export library data") { perform(nil) }.disabled(busy)
+                Button("Import library data") { importing = true }.disabled(busy)
+                if busy { ProgressView("Matching videos…") }
+                if !status.isEmpty { Text(status) }
+            }
+        }.navigationTitle("Device tools")
+        .fileExporter(isPresented: $exporting, document: transfer, contentType: .json, defaultFilename: "Sceneo-library") {
+            switch $0 {
+            case .success: status = "Library data exported"
+            case .failure: status = "Export failed"
+            }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+            do {
+                let url = try result.get()
+                Task {
+                    do {
+                        transfer = try await Task.detached { try Transfer.read(url) }.value
+                        confirm = true
+                    } catch { status = "Unable to read Sceneo data" }
+                }
+            } catch { status = "Unable to open file" }
+        }
+        .confirmationDialog("Replace progress, favorites, watchlist, collections and tags for matching videos? Bookmarks will be merged.", isPresented: $confirm, titleVisibility: .visible) {
+            Button("Import matching records") { perform(transfer) }
+        }
+    }
+
+    private func perform(_ incoming: Transfer?) {
+        busy = true
+        status = ""
+        Task {
+            defer { busy = false }
+            do {
+                let keys = try await Transfer.keys(library)
+                if let incoming { status = "\(try incoming.apply(library, keys: keys)) matching videos updated" }
+                else { transfer = try Transfer.make(library, keys: keys); exporting = true }
+            } catch { status = "Could not transfer library data" }
+        }
+    }
+}
