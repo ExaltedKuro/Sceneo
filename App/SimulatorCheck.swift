@@ -45,6 +45,45 @@ import Foundation
         try? image.pngData()?.write(to: URL.documentsDirectory.appending(path: name + ".png"))
     }
 
+    private static func checkCloud(_ source: URL) async throws -> Bool {
+        let fm = FileManager.default
+        let base = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? fm.removeItem(at: base) }
+        let folder = base.appending(path: "Drive")
+        let nested = folder.appending(path: "Season 1")
+        let clip = nested.appending(path: "Clip.mp4")
+        let notes = folder.appending(path: "Notes.txt")
+        let index = base.appending(path: "State/links.json")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fm.copyItem(at: source, to: clip)
+        try Data("test".utf8).write(to: notes)
+        let store = CloudStore(index: index)
+        let link = try CloudAccess(folder).link(provider: .other, folder: true)
+        try store.save(link)
+        defer { store.forget(link) }
+        guard let saved = CloudStore(index: index).links.first, saved == link else { return false }
+        let (access, _) = try CloudAccess.restore(saved)
+        let entries = try access.list(access.root)
+        guard entries.count == 2, entries.contains(where: { !$0.folder && $0.name == "Notes.txt" }),
+              let child = entries.first(where: { $0.folder }),
+              let item = try access.list(child.url).first, item.name == "Clip.mp4",
+              (try? access.prepare(index)) == nil else { return false }
+        let key = try access.prepare(item.url)
+        let single = try CloudAccess(clip).link(provider: .other, folder: false)
+        let (file, _) = try CloudAccess.restore(single)
+        guard (try? file.prepare(notes)) == nil, !(try file.prepare(file.root)).isEmpty else { return false }
+        do {
+            let library = Library(cloud: saved)
+            let movie = try library.networkMovie(id: key, title: item.name)
+            library.save(2, movie.id, duration: 12)
+        }
+        let resumed = try Library(cloud: saved).networkMovie(id: access.prepare(item.url), title: item.name)
+        guard resumed.position == 2, try await AVURLAsset(url: item.url).load(.duration).seconds > 0 else { return false }
+        store.forget(saved)
+        return CloudStore(index: index).links.isEmpty && !fm.fileExists(atPath: saved.database.path)
+            && fm.fileExists(atPath: clip.path) && fm.fileExists(atPath: notes.path)
+    }
+
     static func run(library: Library, preview: Preview) async {
         let report = URL.documentsDirectory.appending(path: "sceneo-result.txt")
         var stage = "fixture"
@@ -56,6 +95,14 @@ import Foundation
         do {
             await capture("Welcome")
             captureIndex()
+            stage = "Files bookmarks, browsing, movie resume and removal"
+            guard try await checkCloud(source) else { return }
+            if ProcessInfo.processInfo.environment["SCENEO_UI_CHECK"] == "1" {
+                library.sampleCloud = true
+                await capture("Cloud")
+                library.sampleCloud = false
+                try await Task.sleep(for: .milliseconds(500))
+            }
             stage = "watch history"
             let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: file) }

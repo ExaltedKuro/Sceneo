@@ -104,6 +104,7 @@ struct WatchShelf: View {
     let choose: (SharedFolder) -> Void
     let addShare: () -> Void
     let addLocal: () -> Void
+    let addCloud: () -> Void
     @State private var focused: UUID?
 
     var body: some View {
@@ -124,6 +125,7 @@ struct WatchShelf: View {
     private var sources: some View {
         VStack(spacing: 12) {
             ShelfHeading(title: "Add to your library")
+            source("Cloud storage", "Browse drives connected through Files", "cloud.fill", addCloud)
             source("Shared folder", "Stream from a computer or NAS", "externaldrive.connected.to.line.below", addShare)
             source("Import video", "Keep a copy on this device", "square.and.arrow.down", addLocal)
         }

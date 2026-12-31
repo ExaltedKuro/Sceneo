@@ -90,7 +90,7 @@ enum Analyzer {
         message = ""
     }
 
-    func start(_ url: URL, token: UUID, title: String, catalog: Catalog?, stream: NetworkStream? = nil, refresh: Bool = false, media: PreviewMedia? = nil) {
+    func start(_ url: URL, token: UUID, title: String, catalog: Catalog?, stream: NetworkStream? = nil, refresh: Bool = false, media: PreviewMedia? = nil, lightweight: Bool = false) {
         stop()
         owner = token
         message = "Selecting a scene…"
@@ -110,7 +110,7 @@ enum Analyzer {
             var segment: PreviewSegment?
             if !refresh { segment = try? catalog?.cached(id: id, version: version) }
             if segment == nil {
-                segment = try? await Analyzer.best(in: asset, remote: remote != nil, limit: Double(limit), mode: mode)
+                segment = try? await Analyzer.best(in: asset, remote: lightweight || remote != nil, limit: Double(limit), mode: mode)
                 if let segment, !Task.isCancelled {
                     try? catalog?.cache(segment, id: id, version: version)
                 }

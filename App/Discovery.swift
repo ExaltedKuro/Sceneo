@@ -150,6 +150,7 @@ struct LibrarySearch: View {
     @EnvironmentObject private var index: MediaIndex
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var shares: SharedFolders
+    @EnvironmentObject private var cloud: CloudStore
     @State private var query = ""
     @State private var selected: LibraryHit?
     let open: (SharedFolder, [URL]) -> Void
@@ -168,6 +169,7 @@ struct LibrarySearch: View {
         let local = library.movies.filter { matches([$0.title, $0.collection, $0.tags].joined(separator: " "), terms) }
         let videos = remote.filter { !$0.entry.folder }
         List {
+            CloudLinks(filter: query)
             if !shares.items.isEmpty {
                 HStack {
                     if index.running { ProgressView() }
@@ -197,7 +199,7 @@ struct LibrarySearch: View {
                 }
             }
             if !videos.isEmpty { Section("Network videos") { remoteRows(videos) } }
-            if folders.isEmpty && local.isEmpty && videos.isEmpty && !index.running {
+            if folders.isEmpty && local.isEmpty && videos.isEmpty && !index.running && !cloud.links.contains(where: { query.isEmpty || ($0.title + " " + $0.provider.rawValue).localizedStandardContains(query) }) {
                 ContentUnavailableView.search(text: query)
             }
         }

@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
     @Published var importing = false
     #if SCENEO_SMOKE && targetEnvironment(simulator)
     @Published var sampleDetails: Movie?
+    @Published var sampleCloud = false
     var measuredSample: VideoTiming?
     #endif
     private(set) var catalog: Catalog?
@@ -22,16 +23,16 @@ import UniformTypeIdentifiers
     }
 
     func recordPlayback(_ id: String, stream: NetworkStream?) {
-        guard !memory, let movie = movies.first(where: { $0.id == id }),
+        guard !memory, !network || shareID != nil, let movie = movies.first(where: { $0.id == id }),
               (shareID == nil) == (stream == nil) else { return }
         WatchHistory.shared.record(movie, share: shareID, remote: stream?.source, stream: stream)
     }
-    init(memory: Bool = false, share: SharedFolder? = nil) {
+    init(memory: Bool = false, share: SharedFolder? = nil, cloud: CloudLink? = nil) {
         shareID = share?.id
-        network = memory || share != nil
+        network = memory || share != nil || cloud != nil
         self.memory = memory
-        if let share {
-            catalog = try? Catalog(path: share.database.path)
+        if let database = share?.database ?? cloud?.database {
+            catalog = try? Catalog(path: database.path)
             return
         }
         if memory { resetMemory(); return }
@@ -128,7 +129,7 @@ import UniformTypeIdentifiers
         guard let catalog else { return }
         do {
             try catalog.save(time, id: id, session: .playback)
-            if !memory, let duration, duration.isFinite, duration > 0 {
+            if !memory, !network || shareID != nil, let duration, duration.isFinite, duration > 0 {
                 WatchHistory.shared.checkpoint(id, share: shareID, time: time, duration: duration)
             }
             if let index = movies.firstIndex(where: { $0.id == id }), movies[index].position != time {
@@ -157,6 +158,7 @@ import UniformTypeIdentifiers
 }
 
 @main struct SceneoApp: App {
+    @StateObject private var cloud = CloudStore()
     @StateObject private var saved = SavedTitles()
     @StateObject private var index = MediaIndex()
     @StateObject private var shares = SharedFolders()
@@ -164,7 +166,7 @@ import UniformTypeIdentifiers
     @StateObject private var preview = Preview()
     var body: some SwiftUI.Scene {
         WindowGroup {
-            Root().environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
+            Root().environmentObject(cloud).environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
                 .preferredColorScheme(.dark).tint(Cinema.lilac)
                 .task(id: shares.items) { await saved.reload(shares.items) }
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
@@ -198,6 +200,8 @@ struct Root: View {
     @State private var selection: SectionID? = .home
     @State private var picker = false
     @State private var network = false
+    @State private var clouds = false
+    @State private var incoming: CloudSelection?
     @State private var addingSMB = false
     @EnvironmentObject private var shares: SharedFolders
     @AppStorage("activeFolder") private var folderID = ""
@@ -250,10 +254,11 @@ struct Root: View {
         let visible = filtered
         return VStack(spacing: 0) {
             if library.movies.isEmpty {
-                List { networkShelf; importButton }.scrollContentBackground(.hidden)
+                List { CloudLinks(); cloudButton; networkShelf; importButton }.scrollContentBackground(.hidden)
             } else {
                 HStack {
-                    Button("Network libraries", systemImage: "folder") { showSources = true }
+                    Button("Network", systemImage: "folder") { showSources = true }
+                    Button("Cloud", systemImage: "cloud") { clouds = true }
                     Spacer()
                     Menu {
                         Picker("Show", selection: $filter) {
@@ -321,12 +326,19 @@ struct Root: View {
         }
         .onAppear { WatchHistory.shared.migrate(library, shares: shares.items) }
         #if SCENEO_SMOKE && targetEnvironment(simulator)
+        .sheet(isPresented: $library.sampleCloud) { CloudHub() }
         .sheet(item: $library.sampleDetails) { movie in
             NavigationStack {
                 Details(id: movie.id).toolbar { Button("Done") { library.sampleDetails = nil } }
             }
         }
         #endif
+        .sheet(isPresented: $clouds) { CloudHub() }
+        .sheet(item: $incoming) { CloudBrowser(selection: $0) }
+        .onOpenURL { url in
+            guard url.isFileURL, NetworkBrowser.isVideo(url) else { return }
+            incoming = CloudSelection(url, provider: .other, folder: false, remember: false)
+        }
         .sheet(isPresented: $network) { NetworkBrowser(onFolder: selectFolder) }
         .sheet(isPresented: $addingSMB) { NetworkBrowser(source: .smb, onFolder: selectFolder) }
         .sheet(item: $replay) { video in
@@ -359,7 +371,7 @@ struct Root: View {
         WatchShelf(history: .shared, open: { replay = $0 }, browse: { selection = .library }, choose: { folder in
             selectFolder(folder, [folder.root])
             selection = .library
-        }, addShare: { addingSMB = true }, addLocal: { picker = true })
+        }, addShare: { addingSMB = true }, addLocal: { picker = true }, addCloud: { clouds = true })
     }
 
     func page(_ section: SectionID) -> some View {
@@ -415,10 +427,21 @@ struct Root: View {
                 if section == .home { ToolbarItem(placement: .principal) { SceneoMark() } }
                 if section == .home || section == .library {
                     ToolbarItem(placement: .topBarLeading) { networkButton }
-                    ToolbarItem(placement: .primaryAction) { importButton }
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            cloudButton
+                            Button("Add SMB folder", systemImage: "folder.badge.plus") { addingSMB = true }
+                            Button("WebDAV or video URL", systemImage: "network") { network = true }
+                            importButton
+                        } label: { Label("Add source", systemImage: "plus") }
+                    }
                 }
             }
         }
+    }
+
+    var cloudButton: some View {
+        Button("Cloud storage", systemImage: "cloud.fill") { clouds = true }
     }
 
     var networkButton: some View {
@@ -437,6 +460,8 @@ struct Details: View {
     let id: String
     var stream: NetworkStream? = nil
     var temporary = false
+    var external: URL? = nil
+    var sourceLabel: String? = nil
     @State private var token = UUID()
     @State private var playing = false
     @Environment(\.dismiss) var dismiss
@@ -456,7 +481,7 @@ struct Details: View {
 
     private func start(_ movie: Movie, _ url: URL, refresh: Bool = false, media: PreviewMedia? = nil) {
         preview.start(url, token: token, title: movie.title, catalog: temporary ? nil : library.catalog,
-                      stream: stream, refresh: refresh, media: media)
+                      stream: stream, refresh: refresh, media: media, lightweight: external != nil)
     }
 
     private func stage(_ movie: Movie, _ url: URL) -> some View {
@@ -469,7 +494,7 @@ struct Details: View {
                 } else {
                     ZStack {
                         if let still { Image(decorative: still, scale: 1).resizable().scaledToFill() }
-                        else if stream == nil { Artwork(url: url) }
+                        else if stream == nil && external == nil { Artwork(url: url) }
                         else { Dusk() }
                         Color.black.opacity(0.28)
                         if mine && preview.selecting { ProgressView("Selecting a scene…") }
@@ -594,7 +619,7 @@ struct Details: View {
 
     var body: some View {
         if let movie = library.movies.first(where: { $0.id == id }) {
-            let url = stream?.playbackURL ?? library.url(movie)
+            let url = external ?? stream?.playbackURL ?? library.url(movie)
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     stage(movie, url)
@@ -602,8 +627,11 @@ struct Details: View {
                         Text(preview.message).font(.footnote).foregroundStyle(Cinema.silver)
                     }
                     HStack {
-                        Label(stream == nil ? "On device" : (temporary ? "Network stream" : (stream?.root.lastPathComponent ?? "SMB")),
-                              systemImage: stream == nil ? "internaldrive" : "network")
+                        if let sourceLabel { Label(sourceLabel, systemImage: "cloud") }
+                        else {
+                            Label(stream == nil ? "On device" : (temporary ? "Network stream" : (stream?.root.lastPathComponent ?? "SMB")),
+                                  systemImage: stream == nil ? "internaldrive" : "network")
+                        }
                         if movie.watched { Label("Watched", systemImage: "checkmark.circle.fill") }
                     }.font(.caption.bold()).foregroundStyle(Cinema.gold)
                     Text(movie.title).font(.system(.title, design: .rounded, weight: .bold)).textSelection(.enabled)
@@ -613,7 +641,7 @@ struct Details: View {
                     }
                     playbackAction(movie)
                     if !temporary { options(movie) }
-                    if stream == nil {
+                    if stream == nil && external == nil {
                         Menu {
                             Button(movie.watched ? "Mark unwatched" : "Mark watched and clear progress") {
                                 library.update { try $0.watched(!movie.watched, id: id) }
