@@ -25,6 +25,7 @@ enum SourceKind: String, CaseIterable {
 struct NetworkEntry: Identifiable, Hashable {
     let url: URL
     let folder: Bool
+    var revision: String = ""
     var id: URL { url }
     var name: String { url.lastPathComponent }
 }

@@ -133,6 +133,7 @@ enum ShareError: LocalizedError {
             }
             try write(items.filter { $0.id != share.id })
             WatchHistory.shared.remove(share: share.id)
+            Task { await Stills.shared.clear(root: share.root) }
         } catch { self.error = "Unable to remove this library. Close its player and retry." }
     }
 }

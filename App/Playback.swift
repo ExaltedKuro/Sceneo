@@ -135,8 +135,10 @@ struct PreviewSurface: UIViewRepresentable {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
     }
     let player: AVPlayer
+    var fill = false
     func makeUIView(context: Context) -> Surface { Surface() }
     func updateUIView(_ view: Surface, context: Context) {
+        (view.layer as? AVPlayerLayer)?.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         (view.layer as? AVPlayerLayer)?.player = player
     }
 }
@@ -147,7 +149,7 @@ struct FullPlayer: View {
     @Environment(\.scenePhase) var phase
     @StateObject private var session = FullPlayback()
     @AppStorage("audioLanguage") private var language = ""
-    @AppStorage("skipSeconds") private var skip = 10
+    @AppStorage("skipSeconds") private var skip = 15
     @State private var attempt = 0
     @State private var audioOptions = false
     @State private var subtitleOptions = false
@@ -222,36 +224,155 @@ struct FullPlayer: View {
     let url: URL
     var stream: NetworkStream? = nil
 
-    var body: some View {
-        VStack {
+    @AppStorage("fillScreen") private var fill = true
+    @AppStorage("landscapePlayback") private var landscape = true
+    @AppStorage("swipeVolume") private var swipeVolume = true
+    @AppStorage("doubleTapSeek") private var doubleTap = true
+    @AppStorage("hideDelay") private var hideDelay = 4
+    @State private var visible = true
+    @State private var playing = false
+    @State private var elapsed = 0.0
+    @State private var duration = 1.0
+    @State private var scrubbing = false
+    @State private var volumeStart: Float?
+    @State private var notice = ""
+    @State private var interaction = Date()
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+
+    @State private var lastToggle = Date.distantPast
+
+    private func toggle() {
+        guard Date().timeIntervalSince(lastToggle) > 0.32 else { return }
+        lastToggle = Date()
+        interaction = Date()
+        if session.finished { Task { await session.replay() } }
+        else if session.player.rate != 0 { session.player.pause() }
+        else { session.player.play() }
+    }
+
+    private func jump(_ delta: Int) {
+        interaction = Date()
+        let target = session.player.currentTime().seconds + Double(delta)
+        notice = (delta > 0 ? "+" : "") + "\(delta)s"
+        Task { await session.seek(target) }
+    }
+
+    private var gestures: some View {
+        GeometryReader { proxy in
+            Color.clear.contentShape(Rectangle())
+                .onTapGesture(count: 2, coordinateSpace: .local) { point in
+                    guard doubleTap, session.ready else { visible.toggle(); interaction = Date(); return }
+                    let x = point.x / max(1, proxy.size.width)
+                    let offset = PlaybackPolicy.tapOffset(fraction: Double(x), interval: skip)
+                    if offset != 0 { jump(offset) }
+                    else { toggle(); visible = true }
+                }
+                .onTapGesture { visible.toggle(); interaction = Date() }
+        }
+    }
+
+    private var transport: some View {
+        HStack(spacing: 44) {
+            skipButton(-skip)
+            Button(action: toggle) {
+                Image(systemName: session.finished ? "arrow.counterclockwise" : (playing ? "pause.fill" : "play.fill"))
+                    .font(.title.bold()).frame(width: 68, height: 68)
+                    .background(.indigo.opacity(0.87), in: Circle())
+            }.accessibilityLabel(session.finished ? "Replay" : (playing ? "Pause" : "Play"))
+            skipButton(skip)
+        }.font(.title2.bold()).foregroundStyle(.white).shadow(radius: 5)
+    }
+
+    private var timeline: some View {
+        HStack {
+            Text(Duration.seconds(elapsed).formatted(.time(pattern: .hourMinuteSecond)))
+            Slider(value: $elapsed, in: 0...duration) { editing in
+                interaction = Date()
+                if editing { scrubbing = true }
+                else { Task { await session.seek(elapsed); scrubbing = false } }
+            }.accessibilityLabel("Playback position")
+            Text(Duration.seconds(duration).formatted(.time(pattern: .hourMinuteSecond)))
+        }.font(.caption.monospacedDigit()).padding(.horizontal)
+    }
+
+    private var chrome: some View {
+        VStack(spacing: 0) {
             HStack {
-                Text(movie.title).lineLimit(1)
+                Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).frame(width: 44, height: 44)
+                Text(movie.title).font(.headline).lineLimit(1)
                 Spacer()
-                Button("Done") { dismiss() }
-            }.padding()
+                Button("From start") { Task { await session.seek(0) } }.font(.caption)
+                Button(fill ? "Fit" : "Fill", systemImage: fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+                    fill.toggle()
+                    interaction = Date()
+                }.frame(minWidth: 58, minHeight: 44)
+            }.padding(.horizontal, 10)
+            Spacer()
+            if session.ready {
+                transport
+                Spacer()
+                timeline
+                controls
+            }
+        }
+        .foregroundStyle(.white)
+        .background {
+            LinearGradient(colors: [.black.opacity(0.85), .clear, .black.opacity(0.86)],
+                           startPoint: .top, endPoint: .bottom).ignoresSafeArea().allowsHitTesting(false)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            PreviewSurface(player: session.player, fill: fill)
+                .ignoresSafeArea().allowsHitTesting(false)
+            CaptionOverlay(captions: session.captions)
+                .padding(.bottom, visible ? 76 : 0)
             if let failure = session.failure {
                 ContentUnavailableView {
                     Label("Playback stopped", systemImage: "video.slash")
-                } description: {
-                    Text(failure)
-                } actions: {
+                } description: { Text(failure) } actions: {
                     Button("Retry") { attempt += 1 }
+                    Button("Close") { dismiss() }
                 }
             } else {
-                VideoPlayer(player: session.player) {
-                    CaptionOverlay(captions: session.captions)
+                gestures.ignoresSafeArea()
+                if !session.ready { ProgressView("Opening video…") }
+                if visible || !session.ready || voiceOver { chrome }
+                if !notice.isEmpty {
+                    Text(notice).bold().padding(12).background(.ultraThinMaterial, in: Capsule())
+                        .offset(y: -62).allowsHitTesting(false)
                 }
-                    .overlay { if !session.ready { ProgressView("Opening video…") } }
-                HStack(spacing: 36) {
-                    skipButton(-skip)
-                    if session.finished {
-                        Button("Replay") { Task { await session.replay() } }
-                    } else {
-                        Button("From start") { Task { await session.seek(0) } }
-                    }
-                    skipButton(skip)
-                }.disabled(!session.ready)
-                controls
+            }
+        }
+        .background(PlayerOrientation(enabled: landscape))
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { value in
+            let delta = value.translation
+            guard swipeVolume, !scrubbing, abs(delta.height) > abs(delta.width) else { return }
+            if volumeStart == nil { volumeStart = session.muted ? 0 : session.level }
+            if session.muted { session.toggleMute() }
+            session.setLevel((volumeStart ?? 0) - Float(delta.height / 240))
+            notice = "Volume \(Int(session.level * 100))%"
+            interaction = Date()
+        }.onEnded { _ in volumeStart = nil })
+        .task(id: session.ready) {
+            guard session.ready else { return }
+            interaction = Date()
+            while !Task.isCancelled {
+                let time = session.player.currentTime().seconds
+                if let total = session.duration, total.isFinite && total > 0 { duration = total }
+                if !scrubbing && time.isFinite { elapsed = min(duration, max(0, time)) }
+                playing = session.player.rate != 0
+                let idle = Date().timeIntervalSince(interaction)
+                if idle > 0.85 && !notice.isEmpty { notice = "" }
+                if session.finished || (!playing && session.player.timeControlStatus == .paused) { visible = true }
+                if playing && visible && !scrubbing && !naming && !audioOptions && !subtitleOptions && hideDelay > 0 && idle > Double(hideDelay) {
+                    visible = false
+                }
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
         .preferredColorScheme(.dark)
@@ -307,10 +428,41 @@ struct FullPlayer: View {
 
     private func skipButton(_ amount: Int) -> some View {
         Button {
-            let target = session.player.currentTime().seconds + Double(amount)
-            Task { await session.seek(target) }
+            jump(amount)
         } label: {
-            Label("\(abs(amount))s", systemImage: amount < 0 ? "gobackward" : "goforward")
+            VStack(spacing: 2) {
+                Image(systemName: amount < 0 ? "gobackward" : "goforward")
+                Text(String(abs(amount)) + "s").font(.caption.bold())
+            }.frame(width: 56, height: 56).background(.black.opacity(0.55), in: Circle())
         }.accessibilityLabel("\(amount < 0 ? "Back" : "Forward") \(abs(amount)) seconds")
+    }
+}
+
+struct PlayerOrientation: UIViewRepresentable {
+    final class Anchor: UIView {
+        var enabled = false
+        weak var scene: UIWindowScene?
+        var previous = UIInterfaceOrientationMask.portrait
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard enabled, scene == nil, let current = window?.windowScene,
+                  traitCollection.userInterfaceIdiom == .phone else { return }
+            scene = current
+            previous = current.interfaceOrientation.isLandscape ? .landscape : .portrait
+            DispatchQueue.main.async { [weak self] in
+                self?.scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
+            }
+        }
+    }
+    let enabled: Bool
+    func makeUIView(context: Context) -> Anchor {
+        let view = Anchor()
+        view.enabled = enabled
+        return view
+    }
+    func updateUIView(_ view: Anchor, context: Context) {}
+    static func dismantleUIView(_ view: Anchor, coordinator: ()) {
+        view.scene?.requestGeometryUpdate(.iOS(interfaceOrientations: view.previous)) { _ in }
+        view.scene = nil
     }
 }

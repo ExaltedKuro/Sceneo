@@ -82,6 +82,25 @@ import AVFoundation
                     let memory = Library(memory: saved == nil, share: saved)
                     let movie = try memory.networkMovie(id: stream.mediaID, title: stream.title)
                     if saved != nil {
+                        stage = "SMB recursive search"
+                        let scanner = MediaIndex()
+                        if let saved { scanner.opened(saved, server: server) }
+                        scanner.scan(store, refresh: true)
+                        for _ in 0..<150 {
+                            if !scanner.running { break }
+                            try await Task.sleep(for: .milliseconds(100))
+                        }
+                        guard !scanner.running, scanner.hits.filter({ !$0.entry.folder }).count == 2,
+                              scanner.hits.contains(where: { $0.entry.folder && $0.entry.name == "Season 1" }),
+                              let hit = scanner.hits.first(where: { $0.entry.url == url }), hit.stack.count == 2 else {
+                            errors.append(stage); continue
+                        }
+                        stage = "SMB bulk and persistent artwork"
+                        let batch = scanner.hits.map(\.entry)
+                        guard await Stills.shared.prepare(batch, using: server) == 2,
+                              await Stills().savedImage(hit.entry, root: server.root) != nil else {
+                            errors.append(stage); continue
+                        }
                         stage = "SMB midpoint artwork"
                         guard await Stills.shared.frame(url, connection: server) != nil else { errors.append(stage); continue }
                         stage = "SMB muted preview"

@@ -5,6 +5,7 @@ struct NetworkBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var preview: Preview
     @StateObject private var temporary = Library(memory: true)
+    @EnvironmentObject private var index: MediaIndex
     @EnvironmentObject private var shares: SharedFolders
     let saved: SharedFolder?
     @State private var kind: SourceKind
@@ -50,7 +51,10 @@ struct NetworkBrowser: View {
         var id: String { movie.id }
     }
 
+    @AppStorage("autoArtwork") private var autoArtwork = true
     @State private var showingSearch = false
+    @State private var nested = [NetworkEntry]()
+    @State private var searching = false
 
     private var setup: some View {
         List {
@@ -95,29 +99,47 @@ struct NetworkBrowser: View {
     }
 
     private func gallery(_ server: NetworkConnection) -> some View {
-        let visible = search.isEmpty ? entries : entries.filter { $0.name.localizedStandardContains(search) }
+        let visible = search.isEmpty ? entries : (entries + nested).filter { $0.name.localizedStandardContains(search) }
         return VStack(spacing: 0) {
             if showingSearch {
-                TextField("Filter this folder", text: $search).autocorrectionDisabled()
-                    .textFieldStyle(.roundedBorder).padding(.horizontal)
+                HStack {
+                    TextField("Search this folder and subfolders", text: $search).autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                    if searching { ProgressView() }
+                }.padding(.horizontal)
             }
             if visible.isEmpty {
                 ContentUnavailableView(search.isEmpty ? "Empty folder" : "No matches", systemImage: "folder")
             } else {
-                TitleGrid(visible, title: { $0.name }) { entry in
+                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }) { entry in
                     let playable = kind != .smb || Self.isVideo(entry.url)
                     Button {
                         if entry.folder { browse(server, entry.url) }
                         else { play(server, entry.url) }
                     } label: {
                         GalleryTile(title: entry.name, icon: entry.folder ? "folder" :
-                            (kind == .smb && playable ? nil : (playable ? "play.rectangle" : "doc")),
-                            url: entry.url, connection: server)
+                            (playable ? nil : (playable ? "play.rectangle" : "doc")),
+                            url: entry.url, connection: server, revision: entry.revision)
                     }.disabled(!entry.folder && !playable)
                 }.id(search)
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .task(id: search.isEmpty) {
+            nested = []
+            searching = !search.isEmpty
+            guard !search.isEmpty, let current = folders.last else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            let skipped = await MediaIndex.walk(server, from: current) { rows in
+                guard !Task.isCancelled else { return }
+                nested.append(contentsOf: rows.filter { $0.url.deletingLastPathComponent().path != current.path })
+            }
+            if !Task.isCancelled {
+                searching = false
+                if skipped > 0 { error = "Some folders were inaccessible." }
+            }
+        }
     }
 
     var body: some View {
@@ -127,6 +149,12 @@ struct NetworkBrowser: View {
                 if let connection { gallery(connection) } else { setup }
             }
             .id(folders.last)
+            .task(id: active == nil && autoArtwork ? entries : []) {
+                guard autoArtwork, let connection, active == nil else { return }
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                _ = await Stills.shared.prepare(entries, using: connection)
+            }
             .disabled(operation != nil)
             .overlay {
                 if operation != nil {
@@ -196,7 +224,7 @@ struct NetworkBrowser: View {
         .tint(Color(red: 0.70, green: 0.56, blue: 1))
     }
 
-    private static func isVideo(_ url: URL) -> Bool {
+    nonisolated static func isVideo(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return UTType(filenameExtension: ext)?.conforms(to: .movie) == true ||
             ["mp4", "mov", "m4v", "mkv", "avi", "webm", "mpg", "mpeg", "ts", "m2ts", "3gp"].contains(ext)
@@ -285,8 +313,14 @@ struct NetworkBrowser: View {
                 entries = items
                 folders = stack
                 password = ""
-                if let share { onFolder(share, stack) }
+                if let share {
+                    index.opened(share, server: server)
+                    onFolder(share, stack)
+                }
                 if let target { try await open(server, target) }
+                else if let share, !share.remembered && share.needsLogin {
+                    index.scan(shares)
+                }
             }
         }
     }
@@ -298,7 +332,14 @@ struct NetworkBrowser: View {
             entries = items
             if url != folders.last {
                 search = ""
-                if up { folders.removeLast() } else { folders.append(url) }
+                if up { folders.removeLast() }
+                else {
+                    var path = [server.root]
+                    for component in url.pathComponents.dropFirst(server.root.pathComponents.count) {
+                        if let parent = path.last { path.append(parent.appendingPathComponent(component, isDirectory: true)) }
+                    }
+                    folders = path
+                }
                 if let share { onFolder(share, folders) }
             }
         }

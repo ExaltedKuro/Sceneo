@@ -2,6 +2,20 @@ import XCTest
 @testable import SceneoCore
 
 final class CoreTests: XCTestCase {
+    func testDoubleTapZones() {
+        XCTAssertEqual(PlaybackPolicy.tapOffset(fraction: 0.12, interval: 15), -15)
+        XCTAssertEqual(PlaybackPolicy.tapOffset(fraction: 0.5, interval: 15), 0)
+        XCTAssertEqual(PlaybackPolicy.tapOffset(fraction: 0.9, interval: 15), 15)
+    }
+
+    func testIndexFollowsVisibleRows() {
+        func tile(_ y: Int) -> CGRect { CGRect(x: 0, y: y, width: 120, height: 200) }
+        XCTAssertEqual(GridPosition.current([0: tile(14), 3: tile(232)], height: 600, count: 30), 0)
+        XCTAssertEqual(GridPosition.current([0: tile(-180), 3: tile(38), 4: tile(38)], height: 600, count: 30), 3)
+        XCTAssertEqual(GridPosition.current([21: tile(-52), 29: tile(386)], height: 600, count: 30), 29)
+        XCTAssertNil(GridPosition.current([0: tile(0)], height: 600, count: 0))
+    }
+
     func testPlaybackBounds() {
         XCTAssertEqual(PlaybackPolicy.resume(7.5, duration: 10), 7.5)
         for value in [Double.nan, .infinity, -1, 10, 100] {

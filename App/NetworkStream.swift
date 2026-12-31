@@ -75,7 +75,10 @@ final class NetworkConnection {
                       let type = row[.fileResourceTypeKey] as? URLFileResourceType,
                       type == .directory || type == .regular else { return nil }
                 let folder = type == .directory
-                return NetworkEntry(url: url.appendingPathComponent(name, isDirectory: folder), folder: folder)
+                let size = (row[.fileSizeKey] as? NSNumber)?.stringValue ?? ""
+                let modified = (row[.contentModificationDateKey] as? Date).map { String($0.timeIntervalSince1970) } ?? ""
+                return NetworkEntry(url: url.appendingPathComponent(name, isDirectory: folder), folder: folder,
+                                    revision: "|" + size + "|" + modified)
             }.sorted {
                 if $0.folder != $1.folder { return $0.folder }
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
@@ -183,6 +186,7 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
         playbackURL = URL(string: "sceneo-media://stream/\(UUID().uuidString).\(suffix)")!
     }
 
+    var root: URL { connection.root }
     var mediaID: String { source.absoluteString + "|" + String(length) + "|" + (revision ?? "") }
 
     func previewStream() -> NetworkStream {

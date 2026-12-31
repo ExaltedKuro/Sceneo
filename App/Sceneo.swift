@@ -145,12 +145,13 @@ import UniformTypeIdentifiers
 }
 
 @main struct SceneoApp: App {
+    @StateObject private var index = MediaIndex()
     @StateObject private var shares = SharedFolders()
     @StateObject private var library = Library()
     @StateObject private var preview = Preview()
     var body: some SwiftUI.Scene {
         WindowGroup {
-            Root().environmentObject(shares).environmentObject(library).environmentObject(preview)
+            Root().environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
                 .preferredColorScheme(.dark).tint(Color(red: 0.70, green: 0.56, blue: 1))
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
                 .task {
@@ -206,10 +207,11 @@ struct Root: View {
     }
     @AppStorage("audioLanguage") private var audioLanguage = ""
     @AppStorage("subtitleLanguage") private var subtitleLanguage = ""
-    @AppStorage("skipSeconds") private var skipSeconds = 10
+    @AppStorage("skipSeconds") private var skipSeconds = 15
     @AppStorage("profile") private var profile = AnalysisProfile.automatic.rawValue
     @AppStorage("previewLength") private var length = 20
-    @State private var query = ""
+    @EnvironmentObject private var index: MediaIndex
+    @AppStorage("autoArtwork") private var autoArtwork = true
     @AppStorage("libraryFilter") private var filter = "All"
     @State private var collection = ""
 
@@ -261,6 +263,10 @@ struct Root: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .task(id: autoArtwork ? library.movies.map(\.id) : []) {
+            guard autoArtwork else { return }
+            _ = await Stills.shared.prepare(library.movies.map { NetworkEntry(url: library.url($0), folder: false) }, using: nil)
+        }
         .sheet(isPresented: $showSources, onDismiss: {
             if addAfterSources { addAfterSources = false; addingSMB = true }
         }) {
@@ -282,7 +288,7 @@ struct Root: View {
     @AppStorage("automatic") private var automatic = true
     var body: some View {
         Group {
-            if width == .regular {
+            if width == .regular && UIDevice.current.userInterfaceIdiom != .phone {
                 NavigationSplitView {
                     List(SectionID.allCases, selection: $selection) { section in
                         NavigationLink(value: section) { Label(section.rawValue, systemImage: section.icon) }
@@ -295,6 +301,9 @@ struct Root: View {
                     }
                 }
             }
+        }
+        .onChange(of: shares.items) { previous, current in
+            for old in previous where !current.contains(old) { index.remove(old.id) }
         }
         .onAppear { WatchHistory.shared.migrate(library, shares: shares.items) }
         .sheet(isPresented: $network) { NetworkBrowser(onFolder: selectFolder) }
@@ -353,6 +362,7 @@ struct Root: View {
                                 ForEach([5,10,15,30,60], id: \.self) { Text("\($0) seconds").tag($0) }
                             }
                         }
+                        ViewingSettings()
                         Toggle("Automatic muted previews", isOn: $automatic)
                         Picker("Preview length", selection: $length) {
                             ForEach([10, 20, 30, 60], id: \.self) { Text("\($0) seconds").tag($0) }
@@ -366,14 +376,7 @@ struct Root: View {
                     ContentUnavailableView("Downloads unavailable", systemImage: section.icon,
                         description: Text("To stream without downloading, open Network from Home or Library."))
                 case .search:
-                    let terms = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                    let matches = library.movies.filter { movie in
-                        terms.allSatisfy { term in
-                            [movie.title, movie.collection, movie.tags].contains { $0.localizedStandardContains(term) }
-                        }
-                    }
-                    List { rows(matches) }.searchable(text: $query, prompt: "Title, collection, or tag")
-                        .overlay { if matches.isEmpty { ContentUnavailableView.search(text: query) } }
+                    LibrarySearch(open: selectFolder)
                 default:
                     if section == .library {
                         libraryPage
@@ -402,30 +405,6 @@ struct Root: View {
         }.disabled(library.importing)
     }
 
-    func rows(_ movies: [Movie]) -> some View {
-        ForEach(movies) { movie in
-            NavigationLink {
-                Details(id: movie.id)
-            } label: {
-                HStack {
-                    Artwork(url: library.url(movie)).frame(width: 136, height: 77)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                        .overlay(alignment: .topTrailing) {
-                            if movie.favorite { Image(systemName: "heart.fill").foregroundStyle(.pink).padding(5) }
-                        }
-                    VStack(alignment: .leading) {
-                        Text(movie.title).font(.headline)
-                        if movie.watched { Label("Watched", systemImage: "checkmark.circle").font(.caption) }
-                        if !movie.collection.isEmpty { Text(movie.collection).font(.caption) }
-                        if movie.position > 0 {
-                            Text(Duration.seconds(movie.position).formatted(.time(pattern: .hourMinuteSecond)))
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                    }
-                }.padding(.vertical, 6)
-            }
-        }
-    }
 }
 
 struct Details: View {

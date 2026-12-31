@@ -144,6 +144,8 @@ import Foundation
         if await seek(0) { player.play() }
     }
 
+    var duration: Double? { player.currentItem.map { playbackDuration($0) } }
+
     private func playbackDuration(_ item: AVPlayerItem) -> Double {
         let seconds = item.duration.seconds
         return seconds.isFinite && seconds > 0 ? seconds : assetDuration

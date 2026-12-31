@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import CryptoKit
 
 struct WatchedVideo: Codable, Identifiable, Equatable {
     let id: UUID
@@ -150,7 +151,44 @@ struct WatchShelf: View {
 actor Stills {
     static let shared = Stills()
     private let cache = NSCache<NSString, CGImage>()
-    private var busy = false
+    private var active = Set<String>()
+    private var generation = 0
+    private var directory: URL { SharedFolder.base.appending(path: "Artwork") }
+
+    private func digest(_ key: String) -> String {
+        SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func clear(root: URL? = nil) {
+        generation += 1
+        cache.removeAllObjects()
+        let location = root.map { directory.appending(path: digest($0.absoluteString)) } ?? directory
+        try? FileManager.default.removeItem(at: location)
+    }
+
+    func savedImage(_ entry: NetworkEntry, root: URL) -> CGImage? {
+        let scope = root.absoluteString
+        let key = digest(scope + "\n" + entry.url.absoluteString + entry.revision)
+        let url = directory.appending(path: digest(scope)).appending(path: key + ".jpg")
+        return UIImage(contentsOfFile: url.path)?.cgImage
+    }
+
+    func prepare(_ entries: [NetworkEntry], using server: NetworkConnection?) async -> Int {
+        let videos = entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }
+        return await withTaskGroup(of: Int.self) { group in
+            var total = 0
+            for (i, video) in videos.enumerated() {
+                if Task.isCancelled { break }
+                if i >= 2 { total += await group.next() ?? 0 }
+                group.addTask(priority: .utility) {
+                    let image = await self.frame(video.url, connection: server, revision: video.revision)
+                    return image == nil ? 0 : 1
+                }
+            }
+            for await count in group { total += count }
+            return total
+        }
+    }
 
     init() {
         cache.totalCostLimit = 24 * 1024 * 1024
@@ -177,19 +215,33 @@ actor Stills {
     }
 
     func frame(_ url: URL, connection: NetworkConnection? = nil, stream: NetworkStream? = nil,
-               poster: Bool = false) async -> CGImage? {
+               poster: Bool = false, revision: String = "") async -> CGImage? {
         if poster { return UIImage(contentsOfFile: url.path)?.cgImage }
-        while busy && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(80)) }
-        guard !Task.isCancelled else { return nil }
-        busy = true
-        defer { busy = false }
+        let scope = connection?.root.absoluteString ?? stream?.root.absoluteString ?? "local"
+        let variant = stream?.mediaID ?? (url.absoluteString + revision)
+        let key = digest(scope + "\n" + variant)
+        let location = directory.appending(path: digest(scope))
+        let file = location.appending(path: key + ".jpg")
+        let epoch = generation
+        while !Task.isCancelled {
+            if let hit = cache.object(forKey: key as NSString) { return hit }
+            if !active.contains(key) {
+                if let image = UIImage(contentsOfFile: file.path)?.cgImage {
+                    cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
+                    return image
+                }
+                if active.count < 3 { break }
+            }
+            try? await Task.sleep(for: .milliseconds(90))
+        }
+        guard !Task.isCancelled, epoch == generation else { return nil }
+        active.insert(key)
+        defer { active.remove(key) }
         let remote: NetworkStream?
         if let stream { remote = stream.previewStream() }
         else if let connection { remote = try? await connection.open(url) }
         else { remote = nil }
         guard !Task.isCancelled, url.isFileURL || remote != nil else { return nil }
-        let key = (remote?.mediaID ?? url.absoluteString) as NSString
-        if let hit = cache.object(forKey: key) { return hit }
         let asset = remote?.asset() ?? AVURLAsset(url: url)
         defer { if let remote { Task { @MainActor in remote.cancel() } } }
         guard let duration = try? await asset.load(.duration).seconds,
@@ -203,7 +255,12 @@ actor Stills {
             guard !Task.isCancelled else { return nil }
             let time = CMTime(seconds: duration * fraction, preferredTimescale: 600)
             guard let image = try? await generator.image(at: time).image, Self.usable(image) else { continue }
-            cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+            guard !Task.isCancelled, generation == epoch else { return nil }
+            if let data = jpeg(image) {
+                try? FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
+                try? data.write(to: file, options: [.atomic, .completeFileProtection])
+            }
+            cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
             return image
         }
         return nil
@@ -213,6 +270,7 @@ actor Stills {
 struct Artwork: View {
     let url: URL
     var connection: NetworkConnection? = nil
+    var revision = ""
     var poster = false
     @State private var still: CGImage?
 
@@ -228,11 +286,10 @@ struct Artwork: View {
             }
             .clipped()
             .accessibilityHidden(true)
-            .task(id: url) {
+            .task(id: url.absoluteString + revision) {
                 still = nil
-                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled else { return }
-                let image = await Stills.shared.frame(url, connection: connection, poster: poster)
+                let image = await Stills.shared.frame(url, connection: connection, poster: poster, revision: revision)
                 guard !Task.isCancelled else { return }
                 still = image
                 if connection != nil, let image,
@@ -299,6 +356,7 @@ struct GalleryTile: View {
     let icon: String?
     let url: URL
     var connection: NetworkConnection? = nil
+    var revision = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -312,7 +370,7 @@ struct GalleryTile: View {
                         Image(systemName: icon).font(.system(size: 36, weight: .medium))
                             .foregroundStyle(violet)
                     } else {
-                        Artwork(url: url, connection: connection)
+                        Artwork(url: url, connection: connection, revision: revision)
                             .overlay(alignment: .bottomLeading) {
                                 Image(systemName: "play.fill").font(.caption.bold())
                                     .foregroundStyle(.white).padding(9)
@@ -330,6 +388,13 @@ struct GalleryTile: View {
     }
 }
 
+private struct TilePositions: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
 struct TitleGrid<Item, Tile: View>: View {
     private let tiles: [(item: Item, title: String, letter: String)]
     private let letters: [String]
@@ -340,16 +405,20 @@ struct TitleGrid<Item, Tile: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var width
 
-    init(_ items: [Item], title: (Item) -> String, @ViewBuilder tile: @escaping (Item) -> Tile) {
+    init(_ items: [Item], title: (Item) -> String, folder: (Item) -> Bool = { _ in false }, @ViewBuilder tile: @escaping (Item) -> Tile) {
         self.tile = tile
         let sorted = items.map { item -> (item: Item, title: String, letter: String) in
             let name = title(item).trimmingCharacters(in: .whitespacesAndNewlines)
             let initial = String(name.prefix(1)).folding(options: [.diacriticInsensitive, .widthInsensitive],
                                                  locale: .current).uppercased()
             let key = initial.first.map { $0.isLetter ? String($0) : "#" } ?? "#"
-            return (item, name, key)
+            return (item, name, folder(item) ? "⌑" : key)
         }.sorted {
-            if $0.letter != $1.letter { return $0.letter < $1.letter }
+            if $0.letter != $1.letter {
+                if $0.letter == "⌑" { return true }
+                if $1.letter == "⌑" { return false }
+                return $0.letter < $1.letter
+            }
             return $0.title.localizedStandardCompare($1.title) == .orderedAscending
         }
         tiles = sorted
@@ -372,19 +441,26 @@ struct TitleGrid<Item, Tile: View>: View {
     var body: some View {
         let count = typeSize.isAccessibilitySize ? 2 : (width == .regular ? 5 : 3)
         let columns = Array(repeating: GridItem(.flexible(minimum: 1), spacing: 12, alignment: .top), count: count)
+        GeometryReader { viewport in
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
                     ForEach(tiles.indices, id: \.self) { i in
-                        tile(tiles[i].item).id(i)
+                        tile(tiles[i].item).background {
+                            GeometryReader { frame in
+                                Color.clear.preference(key: TilePositions.self, value: [i: frame.frame(in: .named("titleGrid"))])
+                            }
+                        }.id(i)
                     }
                 }
-                .scrollTargetLayout()
                 .padding(.leading, 16).padding(.trailing, 34).padding(.vertical, 14)
             }
             .scrollIndicators(.hidden)
-            .scrollPosition(id: $first, anchor: .top)
-            .onChange(of: letters) { _, _ in first = nil; dragging = nil }
+            .coordinateSpace(name: "titleGrid")
+            .onPreferenceChange(TilePositions.self) { frames in
+                let next = GridPosition.current(frames, height: viewport.size.height, count: tiles.count)
+                if next != first { first = next }
+            }
             .buttonStyle(.plain)
             .overlay(alignment: .trailing) {
                 if !letters.isEmpty {
@@ -396,11 +472,12 @@ struct TitleGrid<Item, Tile: View>: View {
             }
             .overlay {
                 if let dragging {
-                    Text(dragging).font(.largeTitle.bold()).foregroundStyle(violet)
-                        .frame(width: 72, height: 72).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
+                    Text(dragging == "⌑" ? "Folders" : dragging).font(.largeTitle.bold()).foregroundStyle(violet)
+                        .frame(minWidth: 72, minHeight: 72).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
                         .allowsHitTesting(false)
                 }
             }
+        }
         }
         .background(Color.black.ignoresSafeArea())
     }
@@ -417,7 +494,10 @@ private struct AlphabetRail: View {
             let step = min(21, geometry.size.height / CGFloat(letters.count))
             VStack(spacing: 0) {
                 ForEach(letters, id: \.self) { letter in
-                    Text(letter).font(.system(size: min(11, step * 0.7), weight: .bold, design: .rounded))
+                    Group {
+                        if letter == "⌑" { Image(systemName: "folder.fill") }
+                        else { Text(letter) }
+                    }.font(.system(size: min(11, step * 0.7), weight: .bold, design: .rounded))
                         .foregroundStyle(letter == current ? Color.black : violet)
                         .frame(width: 28, height: step)
                         .background {
@@ -438,7 +518,7 @@ private struct AlphabetRail: View {
         .frame(width: 28)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Title index")
-        .accessibilityValue(current)
+        .accessibilityValue(current == "⌑" ? "Folders" : current)
         .accessibilityAdjustableAction { direction in
             let i = letters.firstIndex(of: current) ?? 0
             jump(letters[min(letters.count - 1, max(0, i + (direction == .increment ? 1 : -1)))])
