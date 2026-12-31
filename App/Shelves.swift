@@ -8,6 +8,7 @@ struct WatchedVideo: Codable, Identifiable, Equatable {
     let title: String
     let shareID: UUID?
     let remote: URL?
+    var cloud: IndexedPath? = nil
     var position: Double? = nil
     var duration: Double? = nil
     var poster: URL { SharedFolder.base.appending(path: id.uuidString + ".jpg") }
@@ -78,10 +79,10 @@ struct WatchedVideo: Codable, Identifiable, Equatable {
         objectWillChange.send()
     }
 
-    func record(_ movie: Movie, share: UUID?, remote: URL?, stream: NetworkStream? = nil) {
+    func record(_ movie: Movie, share: UUID?, remote: URL?, stream: NetworkStream? = nil, cloud: IndexedPath? = nil) {
         let previous = items.first { $0.shareID == share && $0.movieID == movie.id }
         let video = previous ?? WatchedVideo(id: UUID(), movieID: movie.id, title: movie.title,
-                                             shareID: share, remote: remote)
+                                             shareID: share, remote: remote, cloud: cloud)
         if items.first != video {
             replace([video] + Array(items.filter { $0.id != video.id }.prefix(19)))
         }
@@ -107,19 +108,119 @@ struct WatchShelf: View {
     let addCloud: () -> Void
     @State private var focused: UUID?
 
+    @EnvironmentObject private var index: MediaIndex
+    @EnvironmentObject private var cloud: CloudStore
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @State private var selected: LibraryVideo?
+    @State private var cloudReplay: CloudSelection?
+    @State private var glow = false
+
     var body: some View {
+        let videos = index.videos(library.movies, shares: shares.items, links: cloud.links)
+        let recent = Array(videos.sorted { $0.added > $1.added }.prefix(16))
+        let last = history.items.first
+        let watched = last.flatMap { video in videos.first { $0.matches(video) } }
+        let lead = watched ?? recent.first
+        let related = watched.map { suggestions(for: $0, videos: videos) } ?? []
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+            LazyVStack(alignment: .leading, spacing: 25) {
                 if history.failure { Text("Unable to load or save watch history.").padding(.horizontal) }
-                if history.items.isEmpty { welcome }
-                else { carousel }
-                if !shares.items.isEmpty { networks }
-                else if library.movies.isEmpty && history.items.isEmpty { sources }
+                if let lead {
+                    feature(lead, progress: watched == nil ? nil : last, videos: videos)
+                } else if history.items.isEmpty { welcome }
+                if !history.items.isEmpty { carousel }
+                if !recent.isEmpty { strip("Recently added", recent) }
                 let picks = saved.all(in: library)
                 if !picks.isEmpty { savedRow(picks) }
-                if !library.movies.isEmpty { imports }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 18)
-        }.background { NightBackdrop() }
+                if !related.isEmpty, let watched { strip("Because you watched " + watched.title, related) }
+                if !shares.items.isEmpty { networks }
+                if !cloud.links.isEmpty {
+                    Button(action: addCloud) {
+                        HStack {
+                            Label("Cloud locations", systemImage: "cloud.fill")
+                            Spacer()
+                            Text(String(cloud.links.count))
+                            Image(systemName: "chevron.right")
+                        }.padding().background(Cinema.panel, in: RoundedRectangle(cornerRadius: 16))
+                    }.padding(.horizontal, 20).tint(Cinema.lilac)
+                }
+                if videos.isEmpty && shares.items.isEmpty && cloud.links.isEmpty && history.items.isEmpty { sources }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 14)
+        }
+        .background { NightBackdrop() }
+        .sheet(item: $selected) { VideoDestination(video: $0) }
+        .sheet(item: $cloudReplay) { CloudBrowser(selection: $0) }
+    }
+
+    private func suggestions(for lead: LibraryVideo, videos: [LibraryVideo]) -> [LibraryVideo] {
+        let words = Set(lead.title.lowercased().split { !$0.isLetter }.filter { $0.count > 3 })
+        return Array(videos.lazy.filter { candidate in
+            guard candidate.id != lead.id, candidate.movie?.watched != true else { return false }
+            let sameFolder = candidate.path?.source == lead.path?.source && lead.path != nil &&
+                candidate.path?.parts.dropLast() == lead.path?.parts.dropLast()
+            let sameCollection = lead.movie?.collection.isEmpty == false && candidate.movie?.collection == lead.movie?.collection
+            let similar = candidate.title.lowercased().split { !$0.isLetter }.contains { words.contains($0) }
+            return (sameFolder || sameCollection || similar) && !self.history.items.contains(where: candidate.matches)
+        }.prefix(12))
+    }
+
+    private func feature(_ item: LibraryVideo, progress: WatchedVideo?, videos: [LibraryVideo]) -> some View {
+        let seconds = progress?.position ?? item.movie?.position ?? 0
+        let resume = seconds > 0 && seconds < (progress?.duration ?? .infinity)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label(resume ? "PICK UP HERE" : "SPOTLIGHT", systemImage: "sparkles")
+                    .font(.caption2.bold()).tracking(1.6).foregroundStyle(Cinema.gold)
+                Spacer()
+            }
+            Spacer(minLength: 114)
+            Text(item.source).font(.caption.bold()).foregroundStyle(Cinema.silver)
+            Text(item.title).font(.system(.largeTitle, design: .rounded, weight: .bold)).lineLimit(2)
+            HStack(spacing: 12) {
+                Button { selected = item } label: {
+                    Label(resume ? "Resume" : "Watch", systemImage: "play.fill")
+                }.buttonStyle(CinemaButton())
+                if videos.count > 1 {
+                    Button {
+                        selected = videos.filter { $0.id != item.id }.randomElement()
+                    } label: {
+                        Label("Surprise me", systemImage: "shuffle").font(.subheadline.bold())
+                            .padding(.horizontal, 14).frame(height: 50).background(.thinMaterial, in: Capsule())
+                    }.buttonStyle(.plain)
+                }
+            }
+        }.padding(20).frame(maxWidth: .infinity, minHeight: 320, alignment: .bottomLeading)
+        .background {
+            ZStack {
+                LibraryCover(video: item).id(item.id)
+                LinearGradient(colors: [.black.opacity(0.55), .clear, Cinema.ink.opacity(0.86), Cinema.ink],
+                               startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .modifier(ArtworkFrame(radius: 26))
+        .shadow(color: Cinema.purple.opacity(glow ? 0.32 : 0.13), radius: 18, y: 8)
+        .onAppear {
+            if !reducedMotion { withAnimation(.easeInOut(duration: 4).repeatForever()) { glow = true } }
+        }.padding(.horizontal, 16)
+    }
+
+    private func strip(_ title: String, _ items: [LibraryVideo]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ShelfHeading(title: title).lineLimit(2)
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 14) {
+                    ForEach(items) { item in
+                        Button { selected = item } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                LibraryCover(video: item).frame(width: 184, height: 106).modifier(ArtworkFrame(radius: 14))
+                                Text(item.title).font(.subheadline.bold()).lineLimit(1)
+                                Text(item.source).font(.caption).foregroundStyle(Cinema.silver).lineLimit(1)
+                            }.frame(width: 184, alignment: .leading)
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal, 20)
+            }.scrollIndicators(.hidden)
+        }
     }
 
     private var sources: some View {
@@ -162,11 +263,15 @@ struct WatchShelf: View {
     private var carousel: some View {
         let number = (history.items.firstIndex { $0.id == focused } ?? 0) + 1
         return VStack(spacing: 14) {
-            ShelfHeading(title: "Recently watched", detail: "\(number) / \(history.items.count)")
+            ShelfHeading(title: "Continue watching", detail: "\(number) / \(history.items.count)")
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 12) {
                     ForEach(history.items) { video in
-                        if let shareID = video.shareID, let folder = shares.items.first(where: { $0.id == shareID }) {
+                        if let row = video.cloud, let link = cloud.links.first(where: { $0.id == row.source }) {
+                            Button { cloudReplay = CloudSelection(link, target: row) } label: {
+                                card(video, image: row.artwork, source: link.provider.rawValue, progress: video.position ?? 0)
+                            }
+                        } else if let shareID = video.shareID, let folder = shares.items.first(where: { $0.id == shareID }) {
                             Button { open(video) } label: {
                                 card(video, image: video.poster, source: folder.title, progress: video.position ?? 0)
                             }
@@ -190,7 +295,7 @@ struct WatchShelf: View {
     private func card(_ video: WatchedVideo, image: URL, source: String, progress: Double) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Spacer(minLength: 102)
-            Label(source, systemImage: video.remote == nil ? "internaldrive" : "network")
+            Label(source, systemImage: video.cloud != nil ? "cloud" : (video.remote == nil ? "internaldrive" : "network"))
                 .font(.caption.weight(.semibold)).foregroundStyle(Cinema.silver).lineLimit(1)
             Text(video.title).font(.system(.title2, design: .rounded, weight: .bold))
                 .multilineTextAlignment(.leading).lineLimit(2, reservesSpace: true)
@@ -218,7 +323,7 @@ struct WatchShelf: View {
         .background {
             ZStack {
                 Dusk()
-                Artwork(url: image, poster: video.remote != nil)
+                Artwork(url: image, poster: video.remote != nil || video.cloud != nil)
                     .id(video.remote == nil || FileManager.default.fileExists(atPath: image.path))
                 LinearGradient(stops: [.init(color: .clear, location: 0.15),
                                        .init(color: Cinema.ink.opacity(0.78), location: 0.63),
@@ -299,6 +404,7 @@ actor Stills {
     static let shared = Stills()
     private let cache = NSCache<NSString, CGImage>()
     private var active = Set<String>()
+    private var waitingVisible = 0
     private var generation = 0
     private var directory: URL { SharedFolder.base.appending(path: "Artwork") }
 
@@ -328,7 +434,7 @@ actor Stills {
                 if Task.isCancelled { break }
                 if i >= 2 { total += await group.next() ?? 0 }
                 group.addTask(priority: .utility) {
-                    let image = await self.frame(video.url, connection: server, revision: video.revision)
+                    let image = await self.frame(video.url, connection: server, revision: video.revision, bulk: true)
                     return image == nil ? 0 : 1
                 }
             }
@@ -362,14 +468,17 @@ actor Stills {
     }
 
     func frame(_ url: URL, connection: NetworkConnection? = nil, stream: NetworkStream? = nil,
-               poster: Bool = false, revision: String = "") async -> CGImage? {
+               poster: Bool = false, revision: String = "", cloud: IndexedPath? = nil, bulk: Bool = false) async -> CGImage? {
         if poster { return UIImage(contentsOfFile: url.path)?.cgImage }
         let scope = connection?.root.absoluteString ?? stream?.root.absoluteString ?? "local"
-        let variant = stream?.mediaID ?? (url.absoluteString + revision)
-        let key = digest(scope + "\n" + variant)
-        let location = directory.appending(path: digest(scope))
-        let file = location.appending(path: key + ".jpg")
+        let localID = url.isFileURL ? url.lastPathComponent : url.absoluteString
+        let variant = stream?.mediaID ?? (localID + revision)
+        let key = cloud?.artwork.lastPathComponent ?? digest(scope + "\n" + variant)
+        let location = cloud?.artwork.deletingLastPathComponent() ?? directory.appending(path: digest(scope))
+        let file = cloud?.artwork ?? location.appending(path: key + ".jpg")
         let epoch = generation
+        if !bulk { waitingVisible += 1 }
+        defer { if !bulk { waitingVisible -= 1 } }
         while !Task.isCancelled {
             if let hit = cache.object(forKey: key as NSString) { return hit }
             if !active.contains(key) {
@@ -377,7 +486,7 @@ actor Stills {
                     cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
                     return image
                 }
-                if active.count < 3 {
+                if active.count < (bulk ? 2 : 3) && (!bulk || waitingVisible == 0) {
                     if stream != nil { break }
                     let busy = await FullPlayback.isBusy
                     if !busy && active.count < 3 && !active.contains(key) { break }

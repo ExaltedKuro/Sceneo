@@ -1,4 +1,57 @@
 import SwiftUI
+import CryptoKit
+
+struct IndexedPath: Codable, Identifiable, Equatable {
+    let source: UUID
+    let parts: [String]
+    let folder: Bool
+    let revision: String
+    var discovered = Date()
+    var id: String { source.uuidString + "/" + parts.joined(separator: "/") }
+    var title: String { parts.last ?? "" }
+
+    func url(in root: URL) throws -> URL {
+        guard parts.allSatisfy({ !$0.isEmpty && ![".", ".."].contains($0) && !$0.contains("/") }) else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        var url = root
+        for (i, part) in parts.enumerated() {
+            url.appendPathComponent(part, isDirectory: folder || i < parts.count - 1)
+        }
+        return url
+    }
+
+    var artwork: URL {
+        SharedFolder.base.appending(path: "Artwork/cloud-" + source.uuidString)
+            .appending(path: SHA256.hash(data: Data((id + revision).utf8)).map { String(format: "%02x", $0) }.joined() + ".jpg")
+    }
+}
+
+actor IndexDisk {
+    static let shared = IndexDisk()
+    private func file(_ id: UUID) -> URL { SharedFolder.base.appending(path: id.uuidString + ".index") }
+    func load(_ id: UUID) -> [IndexedPath] {
+        guard let data = try? Data(contentsOf: file(id)),
+              let rows = try? JSONDecoder().decode([IndexedPath].self, from: data) else { return [] }
+        return rows.filter { $0.source == id }
+    }
+    func remove(_ id: UUID) {
+        try? FileManager.default.removeItem(at: file(id))
+        try? FileManager.default.removeItem(at: SharedFolder.base.appending(path: "Artwork/cloud-" + id.uuidString))
+    }
+    func commit(_ rows: [IndexedPath], id: UUID) throws -> [IndexedPath] {
+        let old = Dictionary(load(id).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seen = Set<String>()
+        var next = rows.filter { seen.insert($0.id).inserted }
+        for i in next.indices {
+            if let prior = old[next[i].id], prior.revision == next[i].revision { next[i].discovered = prior.discovered }
+        }
+        try Task.checkCancellation()
+        try JSONEncoder().encode(next).write(to: file(id), options: [.atomic, .completeFileProtection])
+        return next
+    }
+}
+
 
 struct LibraryHit: Identifiable {
     let share: SharedFolder
@@ -27,6 +80,66 @@ struct LibraryHit: Identifiable {
     private var indexed = Set<UUID>()
     private var sessions = [UUID: WeakSession]()
 
+    @Published private(set) var rows = [UUID: [IndexedPath]]()
+    @Published private(set) var cloudFailures = [String]()
+    private var cloud: [CloudLink] = []
+    private var retained = [UUID: NetworkConnection]()
+    func server(_ id: UUID) -> NetworkConnection? { sessions[id]?.server ?? retained[id] }
+    @Published private(set) var imports = [String: Date]()
+    func trackImports(_ ids: [String]) async {
+        let local = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        let paths = ids.map { IndexedPath(source: local, parts: [$0], folder: false, revision: "", discovered: .distantPast) }
+        var next = paths
+        let old = await IndexDisk.shared.load(local)
+        if !old.isEmpty || ids.count == 1 {
+            let now = Date()
+            for i in next.indices { next[i].discovered = now }
+        }
+        guard !Task.isCancelled, let saved = try? await IndexDisk.shared.commit(next, id: local), !Task.isCancelled else { return }
+        imports = Dictionary(uniqueKeysWithValues: saved.map { ($0.title, $0.discovered) })
+    }
+
+    func configure(_ shares: SharedFolders, links: [CloudLink], automatic: Bool) async {
+        cancel()
+        cloud = links
+        let ids = Set(shares.items.map(\.id) + links.map(\.id))
+        for id in rows.keys.filter({ !ids.contains($0) }) { remove(id) }
+        for id in ids where rows[id] == nil {
+            let cached = await IndexDisk.shared.load(id)
+            guard !Task.isCancelled else { return }
+            rows[id] = cached
+        }
+        hits = shares.items.flatMap { folder in
+            (rows[folder.id] ?? []).compactMap { row -> LibraryHit? in
+                guard let url = try? row.url(in: folder.root) else { return nil }
+                return LibraryHit(share: folder, entry: NetworkEntry(url: url, folder: row.folder, revision: row.revision))
+            }
+        }
+        status = ""
+        if automatic { scan(shares, refresh: true) }
+    }
+
+    static func cloudRows(_ link: CloudLink) async throws -> [IndexedPath] {
+        let (grant, _) = try await Task.detached { try CloudAccess.restore(link) }.value
+        if !link.folder {
+            return NetworkBrowser.isVideo(grant.root) ? [IndexedPath(source: link.id, parts: [], folder: false, revision: "")] : []
+        }
+        var result = [IndexedPath]()
+        var pending: [(URL, [String])] = [(grant.root, [])]
+        while let (url, parts) = pending.popLast() {
+            while FullPlayback.isBusy { try await Task.sleep(for: .milliseconds(400)) }
+            try Task.checkCancellation()
+            guard parts.count < 128 else { throw CocoaError(.fileReadUnknown) }
+            let entries = try await Task.detached(priority: .utility) { try grant.list(url) }.value
+            for entry in entries where entry.folder || NetworkBrowser.isVideo(entry.url) {
+                let path = parts + [entry.name]
+                result.append(IndexedPath(source: link.id, parts: path, folder: entry.folder, revision: entry.revision))
+                if entry.folder { pending.append((entry.url, path)) }
+            }
+        }
+        return result
+    }
+
     private final class WeakSession {
         weak var server: NetworkConnection?
         init(_ server: NetworkConnection) { self.server = server }
@@ -49,6 +162,9 @@ struct LibraryHit: Identifiable {
 
     func remove(_ id: UUID) {
         if running { cancel() }
+        retained[id] = nil
+        rows[id] = nil
+        Task { await IndexDisk.shared.remove(id) }
         sessions[id] = nil
         indexed.remove(id)
         hits.removeAll { $0.share.id == id }
@@ -80,11 +196,13 @@ struct LibraryHit: Identifiable {
     func scan(_ shares: SharedFolders, local: [URL] = [], artwork: Bool = false, refresh: Bool = false) {
         guard !running else { return }
         let targets = shares.items.filter { refresh || artwork || !indexed.contains($0.id) }
-        guard !targets.isEmpty || artwork else { return }
+        let locations = cloud.filter { refresh || !indexed.contains($0.id) }
+        guard !targets.isEmpty || !locations.isEmpty || artwork else { return }
         running = true
         preparing = artwork
         status = artwork ? "Preparing thumbnails…" : "Searching folders…"
         unavailable = []
+        cloudFailures = []
         let token = UUID()
         generation = token
         job = Task {
@@ -109,16 +227,11 @@ struct LibraryHit: Identifiable {
                         try await server.connect(encrypted: folder.encrypted)
                     }
                     guard generation == token else { return }
-                    hits.removeAll { $0.share.id == folder.id }
                     var batch = [LibraryHit]()
                     let errors = await Self.walk(server, from: folder.root) { rows in
                         guard self.generation == token else { return }
                         let media = rows.filter { $0.folder || NetworkBrowser.isVideo($0.url) }
                         batch.append(contentsOf: media.map { LibraryHit(share: folder, entry: $0) })
-                        if batch.count >= 100 {
-                            self.hits.append(contentsOf: batch)
-                            batch.removeAll(keepingCapacity: true)
-                        }
                         if artwork {
                             videos += media.filter { !$0.folder }.count
                             prepared += await Stills.shared.prepare(media, using: server)
@@ -126,8 +239,21 @@ struct LibraryHit: Identifiable {
                         }
                     }
                     guard generation == token else { return }
-                    hits.append(contentsOf: batch)
-                    if errors == 0 { indexed.insert(folder.id) }
+                    if errors == 0 {
+                        let paths = batch.map { hit in
+                            IndexedPath(source: folder.id,
+                                parts: Array(hit.entry.url.pathComponents.dropFirst(folder.root.pathComponents.count)),
+                                folder: hit.entry.folder, revision: hit.entry.revision)
+                        }
+                        let snapshot = try await IndexDisk.shared.commit(paths, id: folder.id)
+                        guard generation == token else { return }
+                        if retained.count >= 3, let oldest = retained.keys.first { retained[oldest] = nil }
+                        retained[folder.id] = server
+                        rows[folder.id] = snapshot
+                        hits.removeAll { $0.share.id == folder.id }
+                        hits.append(contentsOf: batch)
+                        indexed.insert(folder.id)
+                    }
                     else { failures += errors; unavailable.append(folder); indexed.remove(folder.id) }
                 } catch {
                     guard generation == token else { return }
@@ -136,13 +262,165 @@ struct LibraryHit: Identifiable {
                     indexed.remove(folder.id)
                 }
             }
+            for link in locations {
+                guard generation == token else { return }
+                status = "Scanning \(link.title)…"
+                do {
+                    let paths = try await Self.cloudRows(link)
+                    try Task.checkCancellation()
+                    let snapshot = try await IndexDisk.shared.commit(paths, id: link.id)
+                    guard generation == token else { return }
+                    rows[link.id] = snapshot
+                    indexed.insert(link.id)
+                } catch {
+                    guard generation == token else { return }
+                    cloudFailures.append(link.title)
+                    failures += 1
+                    indexed.remove(link.id)
+                }
+            }
             guard generation == token else { return }
-            status = artwork ? "\(prepared) of \(videos) thumbnails ready" : "\(hits.count) network items indexed"
+            status = artwork ? "\(prepared) of \(videos) thumbnails ready" : "\(rows.values.reduce(0) { $0 + $1.count }) remote items indexed"
             if failures > 0 { status += " · \(failures) inaccessible locations" }
             preparing = false
             running = false
             job = nil
         }
+    }
+}
+
+
+struct LibraryVideo: Identifiable {
+    let id: String
+    let title: String
+    let source: String
+    let added: Date
+    var movie: Movie?
+    var folder: SharedFolder?
+    var link: CloudLink?
+    var path: IndexedPath?
+
+    func matches(_ video: WatchedVideo) -> Bool {
+        if let movie { return video.shareID == nil && movie.id == video.movieID }
+        if let link { return link.id == video.shareID && path?.id == video.cloud?.id }
+        if let folder, let path { return folder.id == video.shareID && (try? path.url(in: folder.root)) == video.remote }
+        return false
+    }
+}
+
+extension MediaIndex {
+    func videos(_ movies: [Movie], shares: [SharedFolder], links: [CloudLink]) -> [LibraryVideo] {
+        var result = movies.map { movie in
+            LibraryVideo(id: "local/" + movie.id, title: movie.title, source: "On device",
+                         added: imports[movie.id] ?? .distantPast, movie: movie)
+        }
+        for folder in shares {
+            for row in rows[folder.id] ?? [] where !row.folder {
+                result.append(LibraryVideo(id: row.id, title: row.title, source: folder.title, added: row.discovered,
+                                           folder: folder, path: row))
+            }
+        }
+        for link in links {
+            for row in rows[link.id] ?? [] where !row.folder {
+                result.append(LibraryVideo(id: row.id, title: link.folder ? row.title : link.title,
+                    source: link.provider.rawValue + (link.folder ? " · " + link.title : ""),
+                    added: row.discovered, link: link, path: row))
+            }
+        }
+        return result
+    }
+}
+
+struct LibraryCover: View {
+    let video: LibraryVideo
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var index: MediaIndex
+    @State private var still: CGImage?
+
+    var body: some View {
+        ZStack {
+            Dusk()
+            if let movie = video.movie {
+                Artwork(url: library.url(movie))
+            } else if let path = video.path, video.link != nil {
+                Artwork(url: path.artwork, poster: true)
+            } else if let still {
+                Color.clear.overlay { Image(decorative: still, scale: 1).resizable().scaledToFill() }.clipped()
+            } else {
+                Image(systemName: "film").font(.title).foregroundStyle(Cinema.lilac)
+            }
+        }.task(id: video.id + (video.path?.revision ?? "") + String(index.running)) {
+            guard let path = video.path, let folder = video.folder, let url = try? path.url(in: folder.root) else { return }
+            let entry = NetworkEntry(url: url, folder: false, revision: path.revision)
+            var image = await Stills.shared.savedImage(entry, root: folder.root)
+            if image == nil, let server = index.server(folder.id), !Task.isCancelled {
+                image = await Stills.shared.frame(url, connection: server, revision: path.revision)
+            }
+            if !Task.isCancelled { still = image }
+        }
+    }
+}
+
+struct VideoDestination: View {
+    let video: LibraryVideo
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        if let movie = video.movie {
+            NavigationStack {
+                Details(id: movie.id).toolbar { Button("Done") { dismiss() } }
+            }
+        } else if let link = video.link {
+            CloudBrowser(selection: CloudSelection(link, target: video.path))
+        } else if let folder = video.folder, let url = try? video.path?.url(in: folder.root) {
+            NetworkBrowser(saved: folder, target: url, onFolder: { _, _ in })
+        }
+    }
+}
+
+struct AllVideos: View {
+    @EnvironmentObject private var index: MediaIndex
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var shares: SharedFolders
+    @EnvironmentObject private var cloud: CloudStore
+    @State private var selected: LibraryVideo?
+    @State private var query = ""
+    @State private var source = "All"
+
+    var body: some View {
+        let rows = index.videos(library.movies, shares: shares.items, links: cloud.links).filter { item in
+            let kind = item.movie != nil ? "Device" : (item.folder != nil ? "SMB" : "Cloud")
+            return (source == "All" || kind == source) && (query.isEmpty || (item.title + " " + item.source).localizedStandardContains(query))
+        }
+        VStack(spacing: 8) {
+            HStack {
+                TextField("Filter videos", text: $query).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                Menu(source) {
+                    Picker("Source", selection: $source) {
+                        ForEach(["All", "Device", "SMB", "Cloud"], id: \.self) { Text($0) }
+                    }
+                }
+                if index.running { ProgressView() }
+                else { Button("Refresh", systemImage: "arrow.clockwise") { index.scan(shares, refresh: true) }.labelStyle(.iconOnly) }
+            }.padding(.horizontal)
+            if !index.cloudFailures.isEmpty || !index.unavailable.isEmpty {
+                Text("Showing last known titles for " + (index.cloudFailures + index.unavailable.map(\.title)).joined(separator: ", "))
+                    .font(.caption).foregroundStyle(Cinema.gold).padding(.horizontal)
+            }
+            if rows.isEmpty {
+                ContentUnavailableView(index.running ? "Finding videos…" : "No videos here", systemImage: "film.stack",
+                    description: Text("Change the filter or open Sources & imports to add a library."))
+            } else {
+                TitleGrid(rows, title: { $0.title }) { video in
+                    Button { selected = video } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            LibraryCover(video: video).aspectRatio(0.76, contentMode: .fit).modifier(ArtworkFrame(radius: 15))
+                            Text(video.title).lineLimit(2).font(.subheadline.bold())
+                            Text(video.source).font(.caption).foregroundStyle(Cinema.silver).lineLimit(1)
+                        }
+                    }.buttonStyle(.plain)
+                }
+            }
+        }.sheet(item: $selected) { VideoDestination(video: $0) }
     }
 }
 
@@ -153,6 +431,7 @@ struct LibrarySearch: View {
     @EnvironmentObject private var cloud: CloudStore
     @State private var query = ""
     @State private var selected: LibraryHit?
+    @State private var cloudTarget: CloudSelection?
     let open: (SharedFolder, [URL]) -> Void
 
     private func matches(_ name: String, _ terms: [Substring]) -> Bool {
@@ -165,11 +444,23 @@ struct LibrarySearch: View {
             LibraryHit(share: $0, entry: NetworkEntry(url: $0.root, folder: true))
         }
         let remote = terms.isEmpty ? [] : index.hits.filter { matches($0.entry.name, terms) }
+        let matchesCloud = cloud.links.flatMap { link in
+            (index.rows[link.id] ?? []).filter { !terms.isEmpty && matches($0.title, terms) }.map { (link, $0) }
+        }
         let folders = roots + remote.filter { $0.entry.folder }
         let local = library.movies.filter { matches([$0.title, $0.collection, $0.tags].joined(separator: " "), terms) }
         let videos = remote.filter { !$0.entry.folder }
         List {
             CloudLinks(filter: query)
+            if !matchesCloud.isEmpty {
+                Section("In cloud folders") {
+                    ForEach(matchesCloud, id: \.1.id) { link, row in
+                        Button { cloudTarget = CloudSelection(link, target: row) } label: {
+                            Label(row.title + " · " + link.title, systemImage: row.folder ? "folder" : "play.rectangle")
+                        }
+                    }
+                }
+            }
             if !shares.items.isEmpty {
                 HStack {
                     if index.running { ProgressView() }
@@ -199,7 +490,7 @@ struct LibrarySearch: View {
                 }
             }
             if !videos.isEmpty { Section("Network videos") { remoteRows(videos) } }
-            if folders.isEmpty && local.isEmpty && videos.isEmpty && !index.running && !cloud.links.contains(where: { query.isEmpty || ($0.title + " " + $0.provider.rawValue).localizedStandardContains(query) }) {
+            if matchesCloud.isEmpty && folders.isEmpty && local.isEmpty && videos.isEmpty && !index.running && !cloud.links.contains(where: { query.isEmpty || ($0.title + " " + $0.provider.rawValue).localizedStandardContains(query) }) {
                 ContentUnavailableView.search(text: query)
             }
         }
@@ -209,6 +500,7 @@ struct LibrarySearch: View {
         .task(id: terms.isEmpty) {
             if !terms.isEmpty { index.scan(shares) }
         }
+        .sheet(item: $cloudTarget) { CloudBrowser(selection: $0) }
         .sheet(item: $selected, onDismiss: { if !terms.isEmpty { index.scan(shares) } }) { hit in
             NetworkBrowser(saved: hit.share, initial: hit.entry.folder ? hit.stack : [],
                            target: hit.entry.folder ? nil : hit.entry.url, onFolder: open)
@@ -235,6 +527,7 @@ struct ViewingSettings: View {
     @EnvironmentObject private var index: MediaIndex
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var shares: SharedFolders
+    @AppStorage("autoIndex") private var autoIndex = true
     @AppStorage("autoArtwork") private var automatic = true
     @AppStorage("fillScreen") private var fill = true
     @AppStorage("landscapePlayback") private var landscape = true
@@ -264,6 +557,8 @@ struct ViewingSettings: View {
             Toggle("Yellow text", isOn: $yellow)
         }
         Section {
+            Toggle("Refresh saved libraries on launch", isOn: $autoIndex)
+            Text("Refresh reads folder listings from saved SMB and Files locations. Cloud previews are saved when you open videos.").font(.caption)
             Toggle("Prepare whole folders on open", isOn: $automatic)
             if index.running {
                 Button("Stop scan") { index.cancel() }

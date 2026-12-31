@@ -44,7 +44,10 @@ import Foundation
         stream?.enablePlaybackCache()
         let asset = stream?.asset() ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
-        if stream != nil { item.preferredForwardBufferDuration = 8 }
+        if stream != nil {
+            item.preferredForwardBufferDuration = 6
+            item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        }
         player.replaceCurrentItem(with: item)
         observe(item)
         do {
@@ -226,6 +229,10 @@ import Foundation
                     guard let self, let item, self.player.currentItem === item else { return }
                     action(self, note)
                 }.store(in: &observers)
+        }
+        listen(.AVPlayerItemPlaybackStalled, object: item) { model, _ in
+            guard model.network != nil, model.ready, model.pendingPosition == nil else { return }
+            item.preferredForwardBufferDuration = min(24, item.preferredForwardBufferDuration + 6)
         }
         listen(.AVPlayerItemDidPlayToEndTime, object: item) { model, _ in
             guard model.pendingPosition == nil || model.pendingPosition == model.duration, let id = model.movieID else { return }

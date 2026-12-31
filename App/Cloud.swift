@@ -89,13 +89,14 @@ final class CloudAccess {
 
     func list(_ directory: URL) throws -> [NetworkEntry] {
         try read(directory, metadata: true) { folder in
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
             let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
                                                                    options: [.skipsHiddenFiles])
             return urls.compactMap { url in
                 guard let values = try? url.resourceValues(forKeys: keys), values.isSymbolicLink != true,
                       values.isDirectory == true || values.isRegularFile == true else { return nil }
-                return NetworkEntry(url: url, folder: values.isDirectory == true)
+                let revision = "|\(values.fileSize ?? 0)|\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+                return NetworkEntry(url: url, folder: values.isDirectory == true, revision: revision)
             }
         }
     }
@@ -151,6 +152,8 @@ final class CloudAccess {
                 if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
             }
             try write(links.filter { $0.id != link.id })
+            WatchHistory.shared.remove(share: link.id)
+            Task { await IndexDisk.shared.remove(link.id) }
         } catch { self.error = "Couldn’t remove this location. Close its player and try again." }
     }
 }
@@ -163,7 +166,10 @@ struct CloudSelection: Identifiable {
     var picked: URL?
     var remember = true
 
-    init(_ link: CloudLink) {
+    var target: IndexedPath?
+
+    init(_ link: CloudLink, target: IndexedPath? = nil) {
+        self.target = target
         provider = link.provider
         folder = link.folder
         saved = link
@@ -422,6 +428,14 @@ struct CloudBrowser: View {
         }.value
         try Task.checkCancellation()
         access = grant
+        if let target = input.target, let saved = input.saved, target.source == saved.id, saved.folder {
+            let url = try target.url(in: grant.root)
+            let parent = target.folder ? url : url.deletingLastPathComponent()
+            try await show(parent == grant.root ? [grant.root] : [grant.root, parent], using: grant)
+            link = saved
+            if !target.folder { try await open(url, using: grant, saved: saved) }
+            return
+        }
         if selection.folder { try await show([grant.root], using: grant) }
         let prepared = input.folder ? nil : try await Task.detached(priority: .userInitiated) {
             try grant.prepare(grant.root)
@@ -460,6 +474,16 @@ struct CloudBrowser: View {
         if NetworkBrowser.isVideo(url) {
             let library = Library(memory: saved == nil, cloud: saved)
             let movie = try library.networkMovie(id: key, title: url.lastPathComponent)
+            if let saved, let access {
+                let parts = Array(url.standardizedFileURL.pathComponents.dropFirst(access.root.standardizedFileURL.pathComponents.count))
+                let revision = entries.first(where: { $0.url == url })?.revision ?? selection.target?.revision ?? ""
+                let row = IndexedPath(source: saved.id, parts: parts, folder: false, revision: revision)
+                library.cloudItem = row
+                Task(priority: .utility) {
+                    defer { withExtendedLifetime(access) {} }
+                    _ = await Stills.shared.frame(url, cloud: row)
+                }
+            }
             video = Video(id: movie.id, url: url, library: library)
         } else if QLPreviewController.canPreview(url as NSURL) {
             document = url

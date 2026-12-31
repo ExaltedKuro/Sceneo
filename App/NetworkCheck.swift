@@ -130,6 +130,13 @@ import AVFoundation
                               let hit = scanner.hits.first(where: { $0.entry.url == url }), hit.stack.count == 2 else {
                             errors.append(stage); continue
                         }
+                        stage = "SMB offline index restore"
+                        let restoredIndex = MediaIndex()
+                        await restoredIndex.configure(store, links: [], automatic: false)
+                        guard restoredIndex.videos([], shares: store.items, links: []).count == 2,
+                              restoredIndex.hits.contains(where: { $0.entry.url == url }) else {
+                            errors.append(stage); continue
+                        }
                         stage = "SMB bulk and persistent artwork"
                         let batch = scanner.hits.map(\.entry)
                         guard await Stills.shared.prepare(batch, using: server) == 2,

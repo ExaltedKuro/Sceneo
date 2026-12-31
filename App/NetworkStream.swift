@@ -229,6 +229,12 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     private let revision: String?
     private var jobs = [ObjectIdentifier: Task<Void, Never>]()
     private var recent = [(range: Range<Int64>, bytes: Data)]()
+    private final class PendingRead {
+        let task: Task<Data, Error>
+        var readers = Set<UUID>()
+        init(_ task: Task<Data, Error>) { self.task = task }
+    }
+    private var pending = [Range<Int64>: PendingRead]()
     private var blockLimit = 2
     private static let block: Int64 = 262144
 
@@ -283,7 +289,33 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
             let start = Int(range.lowerBound - hit.range.lowerBound)
             return hit.bytes.subdata(in: start..<(start + range.count))
         }
+        guard blockLimit > 2 else { return try await fetchBlock(range) }
+        let read = pending[range] ?? PendingRead(Task { @MainActor in try await self.fetchBlock(range) })
+        pending[range] = read
+        let reader = UUID()
+        read.readers.insert(reader)
+        defer { release(range, read, reader) }
+        return try await withTaskCancellationHandler {
+            let data = try await read.task.value
+            try Task.checkCancellation()
+            return data
+        } onCancel: {
+            Task { @MainActor in self.release(range, read, reader) }
+        }
+    }
+
+    @MainActor private func release(_ range: Range<Int64>, _ read: PendingRead, _ reader: UUID) {
+        guard pending[range] === read else { return }
+        read.readers.remove(reader)
+        if read.readers.isEmpty {
+            pending[range] = nil
+            read.task.cancel()
+        }
+    }
+
+    @MainActor private func fetchBlock(_ range: Range<Int64>) async throws -> Data {
         for attempt in 0...2 {
+            try Task.checkCancellation()
             do {
                 let (data, size, _) = try await connection.fetch(source, range: range, revision: revision)
                 try Task.checkCancellation()
@@ -357,6 +389,8 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     func cancel() {
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
+        for read in pending.values { read.task.cancel() }
+        pending.removeAll()
         recent.removeAll()
         blockLimit = 2
     }

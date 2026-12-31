@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
     private let memory: Bool
     private let network: Bool
     private let shareID: UUID?
+    var cloudItem: IndexedPath?
 
     func lastRuntime(_ id: String) -> Double? {
         guard !memory else { return nil }
@@ -24,11 +25,11 @@ import UniformTypeIdentifiers
 
     func recordPlayback(_ id: String, stream: NetworkStream?) {
         guard !memory, !network || shareID != nil, let movie = movies.first(where: { $0.id == id }),
-              (shareID == nil) == (stream == nil) else { return }
-        WatchHistory.shared.record(movie, share: shareID, remote: stream?.source, stream: stream)
+              (shareID == nil || cloudItem != nil) == (stream == nil) else { return }
+        WatchHistory.shared.record(movie, share: shareID, remote: stream?.source, stream: stream, cloud: cloudItem)
     }
     init(memory: Bool = false, share: SharedFolder? = nil, cloud: CloudLink? = nil) {
-        shareID = share?.id
+        shareID = share?.id ?? cloud?.id
         network = memory || share != nil || cloud != nil
         self.memory = memory
         if let database = share?.database ?? cloud?.database {
@@ -195,6 +196,9 @@ enum SectionID: String, CaseIterable, Identifiable {
 }
 
 struct Root: View {
+    @EnvironmentObject private var cloud: CloudStore
+    @AppStorage("autoIndex") private var autoIndex = true
+    @State private var unified = true
     @EnvironmentObject var library: Library
     @Environment(\.horizontalSizeClass) var width
     @State private var selection: SectionID? = .home
@@ -253,7 +257,13 @@ struct Root: View {
     private var libraryPage: some View {
         let visible = filtered
         return VStack(spacing: 0) {
-            if library.movies.isEmpty {
+            Picker("Library", selection: $unified) {
+                Text("All videos").tag(true)
+                Text("Sources & imports").tag(false)
+            }.pickerStyle(.segmented).padding(.horizontal).padding(.bottom, 8)
+            if unified {
+                AllVideos()
+            } else if library.movies.isEmpty {
                 List { CloudLinks(); cloudButton; networkShelf; importButton }.scrollContentBackground(.hidden)
             } else {
                 HStack {
@@ -320,6 +330,13 @@ struct Root: View {
                     }
                 }
             }
+        }
+        .task(id: library.movies.map(\.id)) { await index.trackImports(library.movies.map(\.id)) }
+        .task(id: shares.items.map(\.id) + cloud.links.map(\.id)) {
+            await index.configure(shares, links: cloud.links, automatic: autoIndex)
+        }
+        .onChange(of: autoIndex) { _, enabled in
+            if enabled { index.scan(shares, refresh: true) }
         }
         .onChange(of: shares.items) { previous, current in
             for old in previous where !current.contains(old) { index.remove(old.id) }

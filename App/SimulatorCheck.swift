@@ -68,6 +68,21 @@ import Foundation
               let child = entries.first(where: { $0.folder }),
               let item = try access.list(child.url).first, item.name == "Clip.mp4",
               (try? access.prepare(index)) == nil else { return false }
+        let indexed = try await MediaIndex.cloudRows(saved)
+        guard indexed.count == 2, let row = indexed.first(where: { !$0.folder }),
+              row.parts == ["Season 1", "Clip.mp4"],
+              try row.url(in: access.root).lastPathComponent == "Clip.mp4" else { return false }
+        let invalid = IndexedPath(source: saved.id, parts: ["..", "State"], folder: true, revision: "")
+        guard (try? invalid.url(in: access.root)) == nil else { return false }
+        let first = try await IndexDisk.shared.commit(indexed + indexed, id: saved.id)
+        let again = try await IndexDisk.shared.commit(MediaIndex.cloudRows(saved), id: saved.id)
+        guard first.count == 2, first == again,
+              await Stills.shared.frame(item.url, cloud: row) != nil,
+              await Stills().frame(row.artwork, poster: true) != nil else { return false }
+        let restored = MediaIndex()
+        await restored.configure(SharedFolders(), links: [saved], automatic: false)
+        let combined = restored.videos([], shares: [], links: [saved])
+        guard combined.count == 1, combined.first?.path?.id == row.id else { return false }
         let key = try access.prepare(item.url)
         let single = try CloudAccess(clip).link(provider: .other, folder: false)
         let (file, _) = try CloudAccess.restore(single)
@@ -96,7 +111,8 @@ import Foundation
             await capture("Welcome")
             captureIndex()
             stage = "Files bookmarks, browsing, movie resume and removal"
-            guard try await checkCloud(source) else { return }
+            guard let cloudFixture = Bundle.main.url(forResource: "playback", withExtension: "mp4"),
+                  try await checkCloud(cloudFixture) else { return }
             if ProcessInfo.processInfo.environment["SCENEO_UI_CHECK"] == "1" {
                 library.sampleCloud = true
                 await capture("Cloud")
