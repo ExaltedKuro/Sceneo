@@ -13,7 +13,7 @@ jobs:
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:
@@ -21,8 +21,15 @@ jobs:
       - name: Test core and build for simulator
         id: build
         run: sh Scripts/verify-mac.sh
-      - name: Check iPhone playback, audio, subtitles and cleanup
+      - name: Build isolated SMB fixture server
+        id: fixtures
+        run: GOBIN="$RUNNER_TEMP/sceneo-tools" GOTOOLCHAIN=go1.27.5 go install github.com/PlakarKorp/go-smb/cmd/smbserver@v1.1.0
+      - name: Check iPhone local, HTTP, HTTPS, WebDAV and SMB playback
+        env:
+          SCENEO_HOSTED: ${{ runner.environment }}
         run: bash Scripts/smoke-ios.sh iPhone
-      - name: Check iPad playback, audio, subtitles and cleanup
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      - name: Check iPad local, HTTP, HTTPS, WebDAV and SMB playback
+        env:
+          SCENEO_HOSTED: ${{ runner.environment }}
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
         run: bash Scripts/smoke-ios.sh iPad

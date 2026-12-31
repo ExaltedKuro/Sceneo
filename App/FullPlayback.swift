@@ -18,13 +18,15 @@ import Foundation
     private var group: AVMediaSelectionGroup?
     private var options: [AVMediaSelectionOption] = []
     private var movieID: String?
+    private var network: NetworkStream?
     private weak var library: Library?
     private var observers = Set<AnyCancellable>()
     private var resumeAfterInterruption = false
     private var activeSession = false
     private static weak var current: FullPlayback?
 
-    func open(_ movie: Movie, url: URL, library: Library, language: String, subtitleLanguage: String = "") async {
+    func open(_ movie: Movie, url: URL, library: Library, language: String, subtitleLanguage: String = "",
+              stream: NetworkStream? = nil) async {
         if let other = Self.current, other !== self {
             other.close()
             other.failure = "Playback moved to another window."
@@ -35,7 +37,8 @@ import Foundation
         movieID = movie.id
         failure = nil
         finished = false
-        let asset = AVURLAsset(url: url)
+        network = stream
+        let asset = stream?.asset() ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         player.replaceCurrentItem(with: item)
         observe(item)
@@ -218,6 +221,8 @@ import Foundation
         ready = false
         player.pause()
         player.replaceCurrentItem(with: nil)
+        network?.cancel()
+        network = nil
         options = []
         tracks = []
         selected = nil

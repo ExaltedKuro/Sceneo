@@ -212,6 +212,7 @@ struct FullPlayer: View {
     }
     let movie: Movie
     let url: URL
+    var stream: NetworkStream? = nil
 
     var body: some View {
         VStack {
@@ -282,7 +283,8 @@ struct FullPlayer: View {
         .task(id: attempt) {
             refreshMarks()
             let latest = library.movies.first { $0.id == movie.id } ?? movie
-            await session.open(latest, url: url, library: library, language: language, subtitleLanguage: subtitleLanguage)
+            await session.open(latest, url: url, library: library, language: language,
+                               subtitleLanguage: subtitleLanguage, stream: stream)
         }
         .task(id: session.ready) {
             guard session.ready else { return }

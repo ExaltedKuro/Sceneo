@@ -190,7 +190,7 @@ import Foundation
             stage = "subtitle cleanup"
             guard try db.subtitle(imported.id) == nil, FileManager.default.fileExists(atPath: vtt.path) else { return }
             guard library.error == nil, Set(library.movies.map(\.id)) == before else { return }
-            stage = "PASS"
+            stage = await NetworkCheck.run()
         } catch {
             stage += " / " + String(describing: error)
         }

@@ -8,7 +8,10 @@ import UniformTypeIdentifiers
     private(set) var catalog: Catalog?
     private let folder = URL.applicationSupportDirectory.appending(path: "Sceneo")
 
-    init() {
+    private let memory: Bool
+    init(memory: Bool = false) {
+        self.memory = memory
+        if memory { resetMemory(); return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let db = try Catalog(path: folder.appending(path: "library.sqlite").path)
@@ -16,6 +19,21 @@ import UniformTypeIdentifiers
             catalog = db
             cleanRemovedFiles()
         } catch { self.error = "Unable to open the library. Check available storage and restart Sceneo." }
+    }
+
+    func resetMemory() {
+        guard memory else { return }
+        movies = []
+        catalog = try? Catalog(path: ":memory:")
+    }
+
+    func networkMovie(id: String, title: String) throws -> Movie {
+        guard memory, let catalog else { throw NetworkProblem.connection }
+        if let movie = movies.first(where: { $0.id == id }) { return movie }
+        try catalog.add(id: id, title: title)
+        movies = try catalog.list()
+        guard let movie = movies.first(where: { $0.id == id }) else { throw NetworkProblem.connection }
+        return movie
     }
 
     func url(_ movie: Movie) -> URL { folder.appending(path: movie.id) }
@@ -142,6 +160,7 @@ struct Root: View {
     @Environment(\.horizontalSizeClass) var width
     @State private var selection: SectionID? = .home
     @State private var picker = false
+    @State private var network = false
     @AppStorage("audioLanguage") private var audioLanguage = ""
     @AppStorage("subtitleLanguage") private var subtitleLanguage = ""
     @AppStorage("skipSeconds") private var skipSeconds = 10
@@ -202,6 +221,7 @@ struct Root: View {
                 }
             }
         }
+        .sheet(isPresented: $network) { NetworkBrowser() }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.movie]) { result in
             switch result {
             case .success(let source): Task { await library.add(source) }
@@ -249,7 +269,7 @@ struct Root: View {
                     }
                 case .downloads:
                     ContentUnavailableView("Downloads unavailable", systemImage: section.icon,
-                        description: Text("Remote sources aren’t connected in this build."))
+                        description: Text("To stream without downloading, open Network from Home or Library."))
                 case .search:
                     let matches = library.movies.filter { movie in
                         query.split(whereSeparator: { $0.isWhitespace }).allSatisfy { term in
@@ -264,7 +284,10 @@ struct Root: View {
                             Label("Your first movie", systemImage: "film.stack")
                         } description: {
                             Text("Choose a video from Files. Sceneo will keep a local copy.")
-                        } actions: { importButton.buttonStyle(.borderedProminent) }
+                        } actions: {
+                            importButton.buttonStyle(.borderedProminent)
+                            networkButton
+                        }
                     } else if section == .library {
                         libraryPage
                     } else {
@@ -283,10 +306,15 @@ struct Root: View {
             .navigationTitle(section == .home ? "Sceneo" : section.rawValue)
             .toolbar {
                 if section == .home || section == .library {
+                    ToolbarItem(placement: .topBarLeading) { networkButton }
                     ToolbarItem(placement: .primaryAction) { importButton }
                 }
             }
         }
+    }
+
+    var networkButton: some View {
+        Button { network = true } label: { Label("Network", systemImage: "network") }
     }
 
     var importButton: some View {

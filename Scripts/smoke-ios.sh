@@ -20,6 +20,9 @@ for runtime in sorted(devices, reverse=True):
 sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   echo "Testing $family $device"
   xcrun simctl bootstatus "$device" -b
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    source Scripts/network-ci.sh
+  fi
   xcrun simctl install "$device" "$app"
   result=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" --sceneo-smoke)
   echo "$result"
@@ -27,7 +30,7 @@ sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   sleep 6
   data=$(xcrun simctl get_app_container "$device" "$bundle" data)
   report="$data/Documents/sceneo-result.txt"
-  for ((i=0;i<140;i++)); do
+  for ((i=0;i<240;i++)); do
     kill -0 "$pid"
     if [[ -f "$report" && "$report" -nt "$app/contrast.mp4" ]]; then break; fi
     sleep 1
