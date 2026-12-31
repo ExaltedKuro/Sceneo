@@ -1,0 +1,40 @@
+name: Sceneo iPhone package
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/ios-foundation]
+    paths:
+      - '.github/workflows/iphone.yml'
+      - 'Scripts/build-iphone.sh'
+      - 'Scripts/device-recipient.crt'
+      - 'Sceneo.xcodeproj/**'
+      - 'App/**'
+      - 'Core/**'
+      - 'Signal/**'
+      - 'Resources/**'
+permissions:
+  contents: read
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  device:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build, validate and encrypt arm64 iPhone IPA
+        id: device
+        run: bash Scripts/build-iphone.sh
+      - name: Upload encrypted package for local signing
+        uses: actions/upload-artifact@v7
+        with:
+          name: Sceneo-iPhone-${{ github.sha }}
+          path: ${{ steps.device.outputs.package }}
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

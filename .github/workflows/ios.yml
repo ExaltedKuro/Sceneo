@@ -3,6 +3,13 @@ on:
   workflow_dispatch:
   push:
     branches: ['ci/ios-*']
+    paths-ignore:
+      - '.github/workflows/iphone.yml'
+      - 'Scripts/build-iphone.sh'
+      - 'Scripts/device-recipient.crt'
+      - 'Scripts/*-Device*.ps1'
+      - '.gitignore'
+      - 'IPHONE.md'
 permissions:
   contents: read
 concurrency:

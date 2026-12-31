@@ -60,3 +60,15 @@ fastlane/report.xml
 fastlane/Preview.html
 fastlane/screenshots/**/*.png
 fastlane/test_output
+
+# Local device packages and signing material
+DeviceBuilds/
+*.ipa
+*.ipa.cms
+*.mobileprovision
+*.p8
+*.p12
+*.pfx
+*.key
+*.dpapi
+*.xcarchive/
