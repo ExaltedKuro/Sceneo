@@ -1,12 +1,34 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import QuickLook
+import SafariServices
+
+// Let the provider own the browser session and keep its credentials outside Sceneo.
+private struct DriveWebsite: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let browser = SFSafariViewController(url: url)
+        browser.dismissButtonStyle = .done
+        browser.preferredControlTintColor = UIColor(Cinema.lilac)
+        return browser
+    }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
 
 enum CloudProvider: String, CaseIterable, Identifiable, Codable {
     case google = "Google Drive", mega = "MEGA", proton = "Proton Drive"
     case apple = "iCloud Drive", dropbox = "Dropbox", microsoft = "OneDrive", box = "Box"
     case other = "Other Files location"
     var id: String { rawValue }
+
+    var website: URL? {
+        switch self {
+        case .proton: return URL(string: "https://drive.proton.me/")
+        case .google: return URL(string: "https://drive.google.com/")
+        case .mega: return URL(string: "https://mega.nz/login")
+        default: return nil
+        }
+    }
 
     var store: URL? {
         let code: String
@@ -274,6 +296,7 @@ struct CloudHub: View {
 
 private struct ProviderSetup: View {
     let provider: CloudProvider
+    @State private var websiteOpen = false
     @State private var picker = false
     @State private var folder = true
     @State private var remember = true
@@ -282,6 +305,14 @@ private struct ProviderSetup: View {
 
     var body: some View {
         List {
+            if let website = provider.website {
+                Section {
+                    Button("Open " + provider.rawValue + " on the web", systemImage: "safari") { websiteOpen = true }
+                        .sheet(isPresented: $websiteOpen) { DriveWebsite(url: website).ignoresSafeArea() }
+                } header: { Text("Browse with your provider") } footer: {
+                    Text("Sign in and browse on the provider’s website. This keeps your account separate from Sceneo. To use Sceneo’s player, select a video through Files below.")
+                }
+            }
             if provider == .google || provider == .mega {
                 Section {
                     NavigationLink { DirectDriveView(provider: provider) } label: {

@@ -142,7 +142,8 @@ import Foundation
                 try await Task.sleep(for: .milliseconds(500))
             }
             stage = "VLC decoder"
-            guard try await checkCompatibility(Bundle.main.url(forResource: "compatibility", withExtension: "mkv") ?? cloudFixture) else { return }
+            guard let mkv = Bundle.main.url(forResource: "compatibility", withExtension: "mkv"),
+                  try await checkCompatibility(mkv) else { return }
             stage = "cloud byte reader and queue order"
             let driveFile = DriveEntry(id: "sample", name: "Part 2.mp4", folder: false, bytes: 128)
             let later = DriveEntry(id: "later", name: "Part 10.mp4", folder: false, bytes: 128)
@@ -152,6 +153,19 @@ import Foundation
                   try await provider.previewStream().read(3..<6) == Data([3,4,5]),
                   (try? GoogleDrive.scheme("invalid")) == nil,
                   try GoogleDrive.scheme("123-test.apps.googleusercontent.com") == "com.googleusercontent.apps.123-test" else { return }
+            stage = "VLC seekable cloud input"
+            let input = VideoInput(provider)
+            let rangeOK = await Task.detached {
+                input.open()
+                defer { input.close() }
+                var bytes = [UInt8](repeating: 0, count: 4)
+                guard input.setProperty(NSNumber(value: 126), forKey: .fileCurrentOffsetKey),
+                      input.read(&bytes, maxLength: 4) == 2, bytes[0] == 126, bytes[1] == 127,
+                      input.read(&bytes, maxLength: 4) == 0,
+                      input.setProperty(NSNumber(value: 1), forKey: .fileCurrentOffsetKey) else { return false }
+                return input.read(&bytes, maxLength: 4) == 4 && bytes == [1,2,3,4]
+            }.value
+            guard rangeOK else { return }
             stage = "watch history"
             let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: file) }

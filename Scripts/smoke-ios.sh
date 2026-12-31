@@ -4,10 +4,7 @@ cd "$(dirname "$0")/.."
 app=".build/ios/Build/Products/Debug-iphonesimulator/Sceneo.app"
 test -d "$app"
 bundle=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist")
-if command -v ffmpeg >/dev/null; then
-  ffmpeg -loglevel error -y -i TestMedia/playback.mp4 -map 0:v:0 -map 0:a:0 -c copy "$app/compatibility.mkv"
-  echo "VLC check uses Matroska"
-fi
+node Scripts/matroska.mjs "$app/compatibility.mkv"
 cp TestMedia/contrast.mp4 TestMedia/playback.mp4 TestMedia/english.srt TestMedia/spanish.vtt "$app/"
 families=(iPhone iPad)
 if [[ $# -gt 0 ]]; then families=("$@"); fi

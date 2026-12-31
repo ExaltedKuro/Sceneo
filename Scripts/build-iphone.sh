@@ -17,7 +17,7 @@ plutil -lint "$plist"
 test "$(plutil -extract CFBundleSupportedPlatforms.0 raw "$plist")" = iPhoneOS
 test "$(plutil -extract CFBundleIdentifier raw "$plist")" = local.sceneo.development
 test "$(plutil -extract CFBundleVersion raw "$plist")" = "$GITHUB_RUN_NUMBER"
-for binary in Sceneo "$framework"; do
+for binary in Sceneo "$framework" Frameworks/VLCKit.framework/VLCKit; do
   test -x "$app/$binary"
   echo "Verifying $binary"
   xcrun lipo "$app/$binary" -verify_arch arm64
@@ -25,7 +25,8 @@ for binary in Sceneo "$framework"; do
   grep -Ei 'platform[[:space:]]+IOS[[:space:]]*$' "$output/platform.txt"
 done
 otool -L "$app/Sceneo" | grep -F '@rpath/AMSMB2.framework/AMSMB2'
-if find "$app" \( -name '*.mobileprovision' -o -name '*.p12' -o -name '*.mp4' -o -name '*.p8' -o -name '*.key' -o -name '*.debug.dylib' \) | grep .; then
+otool -L "$app/Sceneo" | grep -F '@rpath/VLCKit.framework/VLCKit'
+if find "$app" \( -name '*.mobileprovision' -o -name '*.p12' -o -name '*.mp4' -o -name '*.mkv' -o -name '*.p8' -o -name '*.key' -o -name '*.debug.dylib' \) | grep .; then
   echo 'Unexpected provisioning data, private keys, test media or debug files'
   exit 1
 fi
