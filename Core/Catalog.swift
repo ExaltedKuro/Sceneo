@@ -4,7 +4,7 @@ import SQLite3
 struct Movie: Identifiable {
     let id: String
     let title: String
-    let position: Double
+    var position: Double
     let favorite: Bool
     let watched: Bool
     let queued: Bool
@@ -59,7 +59,11 @@ final class Catalog {
         INSERT INTO organization(movie) VALUES(NEW.id);
     END;
     INSERT OR IGNORE INTO organization(movie) SELECT id FROM movies;
-    PRAGMA user_version = 3;
+    CREATE TABLE IF NOT EXISTS pending_removals(id TEXT PRIMARY KEY NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS schedule_removal AFTER DELETE ON movies BEGIN
+        INSERT OR IGNORE INTO pending_removals(id) VALUES(OLD.id);
+    END;
+    PRAGMA user_version = 4;
     COMMIT;
     """
 
@@ -71,7 +75,7 @@ final class Catalog {
         }
         db = handle
         try query("PRAGMA user_version") { row in
-            guard sqlite3_column_int(row, 0) <= 3 else { throw Failure.database }
+            guard sqlite3_column_int(row, 0) <= 4 else { throw Failure.database }
         }
         guard sqlite3_exec(db, "PRAGMA foreign_keys = ON", nil, nil, nil) == SQLITE_OK,
               sqlite3_exec(db, Self.schema, nil, nil, nil) == SQLITE_OK else { throw Failure.database }
@@ -101,6 +105,30 @@ final class Catalog {
     func add(id: String, title: String) throws {
         try query("INSERT INTO movies(id,title) VALUES(?,?)", [id, title])
     }
+    // Movie deletion and its pending file cleanup are committed atomically.
+    func removeCopy(_ id: String) throws {
+        try query("DELETE FROM movies WHERE id=?", [id])
+    }
+
+    func pendingRemovals() throws -> [String] {
+        var ids = [String]()
+        try query("SELECT id FROM pending_removals WHERE NOT EXISTS (SELECT 1 FROM movies WHERE movies.id=pending_removals.id)") { row in
+            ids.append(String(cString: sqlite3_column_text(row, 0)))
+        }
+        return ids
+    }
+
+    func acknowledgeRemoval(_ id: String) throws {
+        try query("DELETE FROM pending_removals WHERE id=?", [id])
+    }
+
+    static func importedURL(_ id: String, in folder: URL) -> URL? {
+        guard id.count > 37, UUID(uuidString: String(id.prefix(36))) != nil,
+              id.dropFirst(36).first == ".",
+              id.dropFirst(37).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return folder.appendingPathComponent(id, isDirectory: false)
+    }
+
     func toggle(_ id: String) throws {
         try query("UPDATE movies SET favorite=1-favorite WHERE id=?", [id])
     }

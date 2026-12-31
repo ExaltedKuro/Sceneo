@@ -22,6 +22,23 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try db.bookmark("a", at: .nan, title: "Bad"))
     }
 
+    func testRemoval() throws {
+        let db = try Catalog(path: ":memory:")
+        let id = UUID().uuidString + ".mov"
+        let folder = FileManager.default.temporaryDirectory
+        XCTAssertEqual(Catalog.importedURL(id, in: folder)?.lastPathComponent, id)
+        for invalid in ["../source.mov", "library.sqlite", id + "/other", id + ".bak", id + "%2F"] {
+            XCTAssertNil(Catalog.importedURL(invalid, in: folder))
+        }
+        try db.add(id: id, title: "Copy")
+        try db.bookmark(id, at: 5, title: "Test")
+        try db.removeCopy(id)
+        XCTAssertTrue(try db.bookmarks(id).isEmpty)
+        XCTAssertEqual(try db.pendingRemovals(), [id])
+        try db.acknowledgeRemoval(id)
+        XCTAssertTrue(try db.pendingRemovals().isEmpty)
+    }
+
     func testProfiles() {
         XCTAssertEqual(AnalysisProfile.automatic.mode(for: "Sports Highlights"), 1)
         XCTAssertEqual(AnalysisProfile.automatic.mode(for: "My_Tutorial"), 2)

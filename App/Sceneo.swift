@@ -14,17 +14,50 @@ import UniformTypeIdentifiers
             let db = try Catalog(path: folder.appending(path: "library.sqlite").path)
             movies = try db.list()
             catalog = db
+            cleanRemovedFiles()
         } catch { self.error = "Unable to open the library. Check available storage and restart Sceneo." }
     }
 
     func url(_ movie: Movie) -> URL { folder.appending(path: movie.id) }
+
+    private func cleanRemovedFiles() {
+        guard let catalog else { return }
+        do {
+            for id in try catalog.pendingRemovals() {
+                guard let url = Catalog.importedURL(id, in: folder) else { continue }
+                do {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                    guard attrs[.type] as? FileAttributeType == .typeRegular else { continue }
+                    try FileManager.default.removeItem(at: url)
+                } catch let failure as CocoaError where failure.code == .fileReadNoSuchFile || failure.code == .fileNoSuchFile {
+                    // A previous cleanup may have finished just before termination.
+                }
+                try catalog.acknowledgeRemoval(id)
+            }
+        } catch { self.error = "Storage cleanup is pending. Sceneo will retry next launch." }
+    }
+
+    func remove(_ movie: Movie) {
+        guard let catalog, Catalog.importedURL(movie.id, in: folder) != nil else {
+            error = "Could not verify the imported file."
+            return
+        }
+        do {
+            try catalog.removeCopy(movie.id)
+            movies.removeAll { $0.id == movie.id }
+            cleanRemovedFiles()
+        } catch { self.error = "Could not remove this movie." }
+    }
 
     func add(_ source: URL) async {
         guard let catalog, !importing else { return }
         importing = true
         defer { importing = false }
         let id = UUID().uuidString + "." + source.pathExtension
-        let destination = folder.appending(path: id)
+        guard let destination = Catalog.importedURL(id, in: folder) else {
+            error = "Choose a video with a standard file extension."
+            return
+        }
         do {
             try await Task.detached(priority: .userInitiated) {
                 let granted = source.startAccessingSecurityScopedResource()
@@ -50,7 +83,9 @@ import UniformTypeIdentifiers
         guard let catalog else { return }
         do {
             try catalog.save(time, id: id, session: .playback)
-            movies = try catalog.list()
+            if let index = movies.firstIndex(where: { $0.id == id }), movies[index].position != time {
+                movies[index].position = time
+            }
         } catch { self.error = "Could not save playback progress." }
     }
 
@@ -259,6 +294,8 @@ struct Details: View {
     let id: String
     @State private var token = UUID()
     @State private var playing = false
+    @Environment(\.dismiss) var dismiss
+    @State private var removing = false
     @State private var organizing = false
     @State private var collection = ""
     @State private var tags = ""
@@ -322,6 +359,17 @@ struct Details: View {
                         Button("Preview scene") { preview.start(url, token: token, title: movie.title, catalog: library.catalog) }
                         Button("Reanalyze video") { preview.start(url, token: token, title: movie.title, catalog: library.catalog, refresh: true) }
                     }
+                    Button("Remove from Sceneo", role: .destructive) { removing = true }
+                        .confirmationDialog("Remove this imported copy?", isPresented: $removing, titleVisibility: .visible) {
+                            Button("Remove copy and progress", role: .destructive) {
+                                preview.stop(token)
+                                library.remove(movie)
+                                if !library.movies.contains(where: { $0.id == id }) { dismiss() }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("This deletes the Sceneo copy, bookmarks and progress. The original in Files stays where it is.")
+                        }
                 }.padding()
             }
             .onAppear {
