@@ -4,7 +4,10 @@ cd "$(dirname "$0")/.."
 app=".build/ios/Build/Products/Debug-iphonesimulator/Sceneo.app"
 test -d "$app"
 bundle=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist")
-for family in iPhone iPad; do
+cp TestMedia/contrast.mp4 "$app/contrast.mp4"
+families=(iPhone iPad)
+if [[ $# -gt 0 ]]; then families=("$@"); fi
+for family in "${families[@]}"; do
   device=$(xcrun simctl list devices available -j | python3 -c '
 import json,sys
 devices=json.load(sys.stdin)["devices"]
@@ -17,11 +20,22 @@ for runtime in sorted(devices, reverse=True):
 sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   echo "Testing $family $device"
   xcrun simctl bootstatus "$device" -b
-  result=$(xcrun simctl install "$device" "$app" && xcrun simctl launch --terminate-running-process "$device" "$bundle")
+  xcrun simctl install "$device" "$app"
+  result=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" --sceneo-smoke)
   echo "$result"
   pid=${result##* }
   sleep 6
+  data=$(xcrun simctl get_app_container "$device" "$bundle" data)
+  report="$data/Documents/sceneo-result.txt"
+  for ((i=0;i<90;i++)); do
+    kill -0 "$pid"
+    if [[ -f "$report" && "$report" -nt "$app/contrast.mp4" ]]; then break; fi
+    sleep 1
+  done
   kill -0 "$pid"
+  [[ -f "$report" && "$report" -nt "$app/contrast.mp4" ]] || { echo "No fresh simulator report"; exit 1; }
+  echo "$family media check: $(cat "$report")"
+  grep -qx PASS "$report"
   xcrun simctl terminate "$device" "$bundle"
   xcrun simctl shutdown "$device"
 done

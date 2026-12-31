@@ -112,6 +112,13 @@ import UniformTypeIdentifiers
     var body: some SwiftUI.Scene {
         WindowGroup {
             Root().environmentObject(library).environmentObject(preview).tint(.indigo)
+                #if SCENEO_SMOKE && targetEnvironment(simulator)
+                .task {
+                    if ProcessInfo.processInfo.arguments.contains("--sceneo-smoke") {
+                        await SimulatorCheck.run(library: library, preview: preview)
+                    }
+                }
+                #endif
         }
     }
 }
@@ -312,7 +319,7 @@ struct Details: View {
                 VStack(alignment: .leading, spacing: 20) {
                     Color.black.aspectRatio(16/9, contentMode: .fit).overlay {
                         if preview.owner == token, let player = preview.player {
-                            PreviewSurface(player: player).accessibilityLabel("Muted preview")
+                            PreviewSurface(player: player).accessibilityLabel(preview.muted ? "Muted preview" : "Preview with sound")
                         } else {
                             Text(preview.owner == token ? preview.message : "Sceneo").foregroundStyle(.white)
                         }
@@ -353,7 +360,15 @@ struct Details: View {
                         }
                         Button("Cancel", role: .cancel) {}
                     }
-                    if preview.owner == token && preview.player != nil {
+                    if preview.owner == token && (preview.player != nil || preview.selecting) {
+                        if preview.player != nil {
+                            Button {
+                                preview.toggleMute(token)
+                            } label: {
+                                Label(preview.muted ? "Unmute preview" : "Mute preview",
+                                      systemImage: preview.muted ? "speaker.wave.2" : "speaker.slash")
+                            }
+                        }
                         Button("Stop preview") { preview.stop(token) }
                     } else {
                         Button("Preview scene") { preview.start(url, token: token, title: movie.title, catalog: library.catalog) }

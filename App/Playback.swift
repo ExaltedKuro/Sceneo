@@ -41,10 +41,18 @@ enum Analyzer {
 @MainActor final class Preview: ObservableObject {
     @Published private(set) var owner: UUID?
     @Published private(set) var player: AVPlayer?
+    @Published private(set) var muted = true
+    @Published private(set) var selecting = false
     @Published private(set) var message = ""
     private var analysis: Task<Void, Never>?
     private var status: NSKeyValueObservation?
     private var end: NSObjectProtocol?
+
+    func toggleMute(_ token: UUID) {
+        guard owner == token, let player else { return }
+        muted.toggle()
+        player.isMuted = muted
+    }
 
     func stop(_ token: UUID? = nil) {
         guard token == nil || token == owner else { return }
@@ -55,6 +63,8 @@ enum Analyzer {
         end = nil
         player?.pause()
         player = nil
+        muted = true
+        selecting = false
         owner = nil
         message = ""
     }
@@ -63,6 +73,7 @@ enum Analyzer {
         stop()
         owner = token
         message = "Selecting a scene…"
+        selecting = true
         analysis = Task { [weak self] in
             let id = url.lastPathComponent
             let defaults = UserDefaults.standard
@@ -80,6 +91,7 @@ enum Analyzer {
                 }
             }
             guard !Task.isCancelled, let self, self.owner == token else { return }
+            self.selecting = false
             guard let segment else { self.message = "No preview available"; return }
             let item = AVPlayerItem(url: url)
             item.forwardPlaybackEndTime = CMTime(seconds: segment.start + segment.length, preferredTimescale: 600)

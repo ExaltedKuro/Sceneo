@@ -7,4 +7,4 @@ clang -std=c11 -Wall -Wextra -Werror -O2 -I Signal/include Signal/SceneoSignal.c
 .build/check-signal
 swift test
 xcodebuild -project Sceneo.xcodeproj -scheme Sceneo -configuration Debug -derivedDataPath .build/ios \
-  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO SWIFT_ACTIVE_COMPILATION_CONDITIONS=SCENEO_SMOKE build
