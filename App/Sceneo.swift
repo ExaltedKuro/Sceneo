@@ -150,7 +150,8 @@ import UniformTypeIdentifiers
     @StateObject private var preview = Preview()
     var body: some SwiftUI.Scene {
         WindowGroup {
-            Root().environmentObject(shares).environmentObject(library).environmentObject(preview).tint(.indigo)
+            Root().environmentObject(shares).environmentObject(library).environmentObject(preview)
+                .preferredColorScheme(.dark).tint(Color(red: 0.70, green: 0.56, blue: 1))
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
                 .task {
                     if ProcessInfo.processInfo.arguments.contains("--sceneo-smoke") {
@@ -210,7 +211,6 @@ struct Root: View {
     @AppStorage("previewLength") private var length = 20
     @State private var query = ""
     @AppStorage("libraryFilter") private var filter = "All"
-    @AppStorage("alphabetical") private var alphabetical = false
     @State private var collection = ""
 
     private var filtered: [Movie] {
@@ -224,25 +224,54 @@ struct Root: View {
             default: return true
             }
         }
-        return alphabetical ? result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending } : result
+        return result
     }
+
+    @State private var showSources = false
+    @State private var addAfterSources = false
 
     private var libraryPage: some View {
         let visible = filtered
-        return List {
-            networkShelf
-            if library.movies.isEmpty { importButton } else {
-            Section {
-                Picker("Show", selection: $filter) {
-                    ForEach(["All", "Watchlist", "Watched", "Unwatched", "Favorites"], id: \.self) { Text($0) }
+        return VStack(spacing: 0) {
+            if library.movies.isEmpty {
+                List { networkShelf; importButton }
+            } else {
+                HStack {
+                    Button("Network libraries", systemImage: "folder") { showSources = true }
+                    Spacer()
+                    Menu {
+                        Picker("Show", selection: $filter) {
+                            ForEach(["All", "Watchlist", "Watched", "Unwatched", "Favorites"], id: \.self) { Text($0) }
+                        }
+                        Picker("Collection", selection: $collection) {
+                            Text("All collections").tag("")
+                            ForEach(Set(library.movies.map(\.collection)).subtracting([""]).sorted(), id: \.self) { Text($0) }
+                        }
+                    } label: { Label(filter, systemImage: "line.3.horizontal.decrease.circle") }
+                }.padding(.horizontal).padding(.vertical, 8)
+                if visible.isEmpty {
+                    ContentUnavailableView("No matching videos", systemImage: "film")
+                } else {
+                    TitleGrid(visible, title: { $0.title }) { movie in
+                        NavigationLink { Details(id: movie.id) } label: {
+                            GalleryTile(title: movie.title, icon: nil, url: library.url(movie))
+                        }
+                    }
                 }
-                Picker("Collection", selection: $collection) {
-                    Text("All collections").tag("")
-                    ForEach(Set(library.movies.map(\.collection)).subtracting([""]).sorted(), id: \.self) { Text($0) }
-                }
-                Toggle("Sort by title", isOn: $alphabetical)
             }
-            Section("\(visible.count) on device") { rows(visible) }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .sheet(isPresented: $showSources, onDismiss: {
+            if addAfterSources { addAfterSources = false; addingSMB = true }
+        }) {
+            NavigationStack {
+                List {
+                    FolderShelf(open: { folder in
+                        showSources = false
+                        remember(folder, [folder.root])
+                    }, add: { addAfterSources = true; showSources = false })
+                }.navigationTitle("Network libraries")
+                    .toolbar { Button("Done") { showSources = false } }
             }
         }
         .onChange(of: library.movies.map(\.collection)) { _, names in

@@ -291,3 +291,157 @@ struct FolderShelf: View {
             }
     }
 }
+
+private let violet = Color(red: 0.70, green: 0.56, blue: 1)
+
+struct GalleryTile: View {
+    let title: String
+    let icon: String?
+    let url: URL
+    var connection: NetworkConnection? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(LinearGradient(colors: [Color(red: 0.15, green: 0.13, blue: 0.21),
+                                              Color(red: 0.08, green: 0.07, blue: 0.12)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .aspectRatio(0.76, contentMode: .fit)
+                .overlay {
+                    if let icon {
+                        Image(systemName: icon).font(.system(size: 36, weight: .medium))
+                            .foregroundStyle(violet)
+                    } else {
+                        Artwork(url: url, connection: connection)
+                            .overlay(alignment: .bottomLeading) {
+                                Image(systemName: "play.fill").font(.caption.bold())
+                                    .foregroundStyle(.white).padding(9)
+                                    .background(.black.opacity(0.65), in: Circle()).padding(8)
+                            }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.12)) }
+            Text(title).font(.subheadline.weight(.medium)).lineLimit(2, reservesSpace: true)
+                .foregroundStyle(.white).multilineTextAlignment(.leading)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct TitleGrid<Item, Tile: View>: View {
+    private let tiles: [(item: Item, title: String, letter: String)]
+    private let letters: [String]
+    private let offsets: [String: Int]
+    private let tile: (Item) -> Tile
+    @State private var first: Int?
+    @State private var dragging: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var width
+
+    init(_ items: [Item], title: (Item) -> String, @ViewBuilder tile: @escaping (Item) -> Tile) {
+        self.tile = tile
+        let sorted = items.map { item -> (item: Item, title: String, letter: String) in
+            let name = title(item).trimmingCharacters(in: .whitespacesAndNewlines)
+            let initial = String(name.prefix(1)).folding(options: [.diacriticInsensitive, .widthInsensitive],
+                                                 locale: .current).uppercased()
+            let key = initial.first.map { $0.isLetter ? String($0) : "#" } ?? "#"
+            return (item, name, key)
+        }.sorted {
+            if $0.letter != $1.letter { return $0.letter < $1.letter }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+        tiles = sorted
+        var starts = [String: Int]()
+        var keys = [String]()
+        for (offset, entry) in sorted.enumerated() where starts[entry.letter] == nil {
+            starts[entry.letter] = offset
+            keys.append(entry.letter)
+        }
+        offsets = starts
+        letters = keys
+    }
+
+    private var current: String {
+        if let dragging { return dragging }
+        if let first, tiles.indices.contains(first) { return tiles[first].letter }
+        return letters.first ?? ""
+    }
+
+    var body: some View {
+        let count = typeSize.isAccessibilitySize ? 2 : (width == .regular ? 5 : 3)
+        let columns = Array(repeating: GridItem(.flexible(minimum: 1), spacing: 12, alignment: .top), count: count)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
+                    ForEach(tiles.indices, id: \.self) { i in
+                        tile(tiles[i].item).id(i)
+                    }
+                }
+                .scrollTargetLayout()
+                .padding(.leading, 16).padding(.trailing, 34).padding(.vertical, 14)
+            }
+            .scrollIndicators(.hidden)
+            .scrollPosition(id: $first, anchor: .top)
+            .onChange(of: letters) { _, _ in first = nil; dragging = nil }
+            .buttonStyle(.plain)
+            .overlay(alignment: .trailing) {
+                if !letters.isEmpty {
+                    AlphabetRail(letters: letters, current: current, drag: $dragging) { letter in
+                        guard let index = offsets[letter] else { return }
+                        proxy.scrollTo(index - index % count, anchor: .top)
+                    }
+                }
+            }
+            .overlay {
+                if let dragging {
+                    Text(dragging).font(.largeTitle.bold()).foregroundStyle(violet)
+                        .frame(width: 72, height: 72).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+}
+
+private struct AlphabetRail: View {
+    let letters: [String]
+    let current: String
+    @Binding var drag: String?
+    let jump: (String) -> Void
+
+    var body: some View {
+        GeometryReader { geometry in
+            let step = min(21, geometry.size.height / CGFloat(letters.count))
+            VStack(spacing: 0) {
+                ForEach(letters, id: \.self) { letter in
+                    Text(letter).font(.system(size: min(11, step * 0.7), weight: .bold, design: .rounded))
+                        .foregroundStyle(letter == current ? Color.black : violet)
+                        .frame(width: 28, height: step)
+                        .background {
+                            if letter == current { Circle().fill(violet).frame(width: min(step, 19)) }
+                        }
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                let i = min(letters.count - 1, max(0, Int(value.location.y / max(step, 1))))
+                if drag != letters[i] {
+                    drag = letters[i]
+                    jump(letters[i])
+                }
+            }.onEnded { _ in drag = nil })
+            .frame(maxHeight: .infinity)
+        }
+        .frame(width: 28)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Title index")
+        .accessibilityValue(current)
+        .accessibilityAdjustableAction { direction in
+            let i = letters.firstIndex(of: current) ?? 0
+            jump(letters[min(letters.count - 1, max(0, i + (direction == .increment ? 1 : -1)))])
+        }
+    }
+}

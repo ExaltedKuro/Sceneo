@@ -50,88 +50,81 @@ struct NetworkBrowser: View {
         var id: String { movie.id }
     }
 
+    @State private var showingSearch = false
+
+    private var setup: some View {
+        List {
+            Section {
+                Picker("Source", selection: $kind) {
+                    ForEach(SourceKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .disabled(saved != nil)
+                .onChange(of: kind) { _, _ in reset() }
+                TextField(placeholder, text: $address)
+                    .keyboardType(.URL).textInputAutocapitalization(.never)
+                    .autocorrectionDisabled().disabled(saved != nil)
+                if kind == .smb { TextField("Library name (optional)", text: $label) }
+            } footer: {
+                Text(kind == .direct ? "Use a direct video file link with byte-range support. Playlists and website links aren’t supported." :
+                        "Enter a folder address. Sceneo only lists and reads files.")
+            }
+            Section("Sign in if required") {
+                TextField("Username", text: $user)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                SecureField("Password", text: $password)
+                if kind == .smb {
+                    Toggle("Remember sign-in in Keychain", isOn: $remember)
+                    Toggle("Require SMB 3 encryption", isOn: $encrypted)
+                    if !encrypted { Text("This may expose file contents. Only use a trusted network.").foregroundStyle(.orange) }
+                } else if address.lowercased().hasPrefix("http://") {
+                    Toggle("Allow unencrypted local HTTP", isOn: $allowHTTP)
+                    Text("Others on this network could read or modify traffic. Credentials require HTTPS.")
+                        .foregroundStyle(.orange)
+                }
+            }
+            Section {
+                Button(kind == .direct ? "Stream video" : (kind == .smb && saved == nil ? "Add to Library" : "Connect")) { connect() }
+                    .disabled(address.isEmpty)
+                if !ids.isEmpty {
+                    Button("Clear network session", role: .destructive) { reset() }
+                }
+            } footer: {
+                Text(kind == .smb ? "Sceneo remembers this folder and your progress. Videos stay on the server and stream when opened." : "This session and its progress are temporary.")
+            }
+        }
+    }
+
+    private func gallery(_ server: NetworkConnection) -> some View {
+        let visible = search.isEmpty ? entries : entries.filter { $0.name.localizedStandardContains(search) }
+        return VStack(spacing: 0) {
+            if showingSearch {
+                TextField("Filter this folder", text: $search).autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder).padding(.horizontal)
+            }
+            if visible.isEmpty {
+                ContentUnavailableView(search.isEmpty ? "Empty folder" : "No matches", systemImage: "folder")
+            } else {
+                TitleGrid(visible, title: { $0.name }) { entry in
+                    let playable = kind != .smb || Self.isVideo(entry.url)
+                    Button {
+                        if entry.folder { browse(server, entry.url) }
+                        else { play(server, entry.url) }
+                    } label: {
+                        GalleryTile(title: entry.name, icon: entry.folder ? "folder" :
+                            (kind == .smb && playable ? nil : (playable ? "play.rectangle" : "doc")),
+                            url: entry.url, connection: server)
+                    }.disabled(!entry.folder && !playable)
+                }.id(search)
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                if let connection, let current = folders.last {
-                    Section {
-                        if folders.count > 1 {
-                            Button("Parent folder", systemImage: "arrow.up") {
-                                browse(connection, folders[folders.count - 2], up: true)
-                            }
-                        }
-                        Button("Refresh", systemImage: "arrow.clockwise") { browse(connection, current) }
-                        if close == nil && saved == nil {
-                            Button("Disconnect", role: .destructive) { reset() }
-                        }
-                    } header: { Text(current.host ?? "Server") }
-                    Section(folders.count > 1 ? current.lastPathComponent : "Files") {
-                        if entries.isEmpty { Text("Empty folder") }
-                        TextField("Filter this folder", text: $search).autocorrectionDisabled()
-                        let visible = search.isEmpty ? entries : entries.filter { $0.name.localizedStandardContains(search) }
-                        if visible.isEmpty && !entries.isEmpty { Text("No matches") }
-                        ForEach(visible) { entry in
-                            let playable = kind != .smb || Self.isVideo(entry.url)
-                            Button {
-                                if entry.folder { browse(connection, entry.url) }
-                                else { play(connection, entry.url) }
-                            } label: {
-                                if kind == .smb && playable && !entry.folder {
-                                    HStack(spacing: 14) {
-                                        Artwork(url: entry.url, connection: connection)
-                                            .frame(width: 136, height: 77)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                        Text(entry.name).font(.headline).lineLimit(3)
-                                            .multilineTextAlignment(.leading).foregroundStyle(.primary)
-                                        Spacer(minLength: 0)
-                                    }.padding(.vertical, 4)
-                                } else {
-                                    Label(entry.name, systemImage: entry.folder ? "folder.fill" : (playable ? "play.rectangle.fill" : "doc"))
-                                        .lineLimit(2).padding(.vertical, 6)
-                                }
-                            }.disabled(!entry.folder && !playable)
-                        }
-                    }
-                } else {
-                    Section {
-                        Picker("Source", selection: $kind) {
-                            ForEach(SourceKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }
-                        .disabled(saved != nil)
-                        .onChange(of: kind) { _, _ in reset() }
-                        TextField(placeholder, text: $address)
-                            .keyboardType(.URL).textInputAutocapitalization(.never)
-                            .autocorrectionDisabled().disabled(saved != nil)
-                        if kind == .smb { TextField("Library name (optional)", text: $label) }
-                    } footer: {
-                        Text(kind == .direct ? "Use a direct video file link with byte-range support. Playlists and website links aren’t supported." :
-                                "Enter a folder address. Sceneo only lists and reads files.")
-                    }
-                    Section("Sign in if required") {
-                        TextField("Username", text: $user)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        SecureField("Password", text: $password)
-                        if kind == .smb {
-                            Toggle("Remember sign-in in Keychain", isOn: $remember)
-                            Toggle("Require SMB 3 encryption", isOn: $encrypted)
-                            if !encrypted { Text("This may expose file contents. Only use a trusted network.").foregroundStyle(.orange) }
-                        } else if address.lowercased().hasPrefix("http://") {
-                            Toggle("Allow unencrypted local HTTP", isOn: $allowHTTP)
-                            Text("Others on this network could read or modify traffic. Credentials require HTTPS.")
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    Section {
-                        Button(kind == .direct ? "Stream video" : (kind == .smb && saved == nil ? "Add to Library" : "Connect")) { connect() }
-                            .disabled(address.isEmpty)
-                        if !ids.isEmpty {
-                            Button("Clear network session", role: .destructive) { reset() }
-                        }
-                    } footer: {
-                        Text(kind == .smb ? "Sceneo remembers this folder and your progress. Videos stay on the server and stream when opened." : "This session and its progress are temporary.")
-                    }
-                }
-                if let error { Text(error).foregroundStyle(.red) }
+            VStack(spacing: 0) {
+                if let error { Text(error).foregroundStyle(.red).padding() }
+                if let connection { gallery(connection) } else { setup }
             }
             .id(folders.last)
             .disabled(operation != nil)
@@ -143,6 +136,7 @@ struct NetworkBrowser: View {
                     }.padding(28).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
                 }
             }
+            .navigationBarTitleDisplayMode(.inline)
             .navigationTitle(folders.count > 1 ? (folders.last?.lastPathComponent ?? "Folder") : (share?.title ?? saved?.title ?? "Network"))
             .task {
                 guard !started, let saved else { return }
@@ -160,9 +154,29 @@ struct NetworkBrowser: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if let close {
-                        Button("Libraries", systemImage: "chevron.left") { cancel(); close() }.labelStyle(.titleAndIcon)
+                    if let connection, folders.count > 1 {
+                        Button("Parent folder", systemImage: "chevron.left") {
+                            browse(connection, folders[folders.count - 2], up: true)
+                        }.disabled(operation != nil)
+                    } else if let close {
+                        Button("Libraries", systemImage: "chevron.left") { cancel(); close() }
                     } else { Button("Done") { cancel(); dismiss() } }
+                }
+                if let connection, let current = folders.last {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button("Filter", systemImage: "magnifyingglass") {
+                            showingSearch.toggle()
+                            if !showingSearch { search = "" }
+                        }
+                        Menu {
+                            Button("Refresh", systemImage: "arrow.clockwise") { browse(connection, current) }
+                            if let close { Button("Libraries") { cancel(); close() } }
+                            else {
+                                Button("Done") { cancel(); dismiss() }
+                                if saved == nil { Button("Disconnect", role: .destructive) { reset() } }
+                            }
+                        } label: { Label("Folder options", systemImage: "ellipsis.circle") }
+                    }
                 }
             }
             .interactiveDismissDisabled(operation != nil)
@@ -178,6 +192,8 @@ struct NetworkBrowser: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
+        .tint(Color(red: 0.70, green: 0.56, blue: 1))
     }
 
     private static func isVideo(_ url: URL) -> Bool {
