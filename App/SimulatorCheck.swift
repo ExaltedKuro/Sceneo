@@ -68,7 +68,7 @@ import Foundation
             let full = FullPlayback()
             defer { full.close() }
             stage = "full playback startup"
-            await full.open(imported, url: copy, library: library, language: "es")
+            await full.open(imported, url: copy, library: library, language: "es", subtitleLanguage: "es")
             guard full.ready, let item = full.player.currentItem else {
                 stage += " / " + (full.failure ?? "no player item")
                 return
@@ -103,6 +103,40 @@ import Foundation
                 try await Task.sleep(for: .milliseconds(100))
             }
             guard selectedTag().hasPrefix("en") else { return }
+            stage = "embedded subtitle selection (\(full.captions.tracks.count) tracks)"
+            full.player.pause()
+            guard let legible = try await item.asset.loadMediaSelectionGroup(for: .legible),
+                  full.captions.tracks.count == 2 else { return }
+            func subtitleTag() -> String {
+                let selected = item.currentMediaSelection.selectedMediaOption(in: legible)
+                return selected?.extendedLanguageTag ?? selected?.locale?.identifier ?? ""
+            }
+            stage += " / " + subtitleTag()
+            guard subtitleTag().hasPrefix("es"), let spanish = full.captions.selected else { return }
+            let english = 1 - spanish
+            full.captions.choose(english)
+            try await Task.sleep(for: .milliseconds(300))
+            stage = "switch embedded subtitles without changing audio"
+            guard subtitleTag().hasPrefix("en"), selectedTag().hasPrefix("en") else { return }
+            stage = "external SRT"
+            guard let srt = Bundle.main.url(forResource: "english", withExtension: "srt"),
+                  let vtt = Bundle.main.url(forResource: "spanish", withExtension: "vtt") else { return }
+            await full.captions.load(srt)
+            guard await full.seek(4.5), full.captions.visible == "Color bars",
+                  full.captions.selected == nil else { return }
+            stage = "delay and overlapping external and embedded tracks"
+            full.captions.adjust(delay: 1, enabled: true)
+            guard full.captions.visible.isEmpty else { return }
+            await full.captions.load(vtt)
+            full.captions.choose(english)
+            try await Task.sleep(for: .milliseconds(300))
+            guard full.captions.visible == "Barras de color", subtitleTag().hasPrefix("en") else { return }
+            full.captions.adjust(delay: -0.5, enabled: false)
+            guard full.captions.visible.isEmpty else { return }
+            full.captions.adjust(delay: -0.5, enabled: true)
+            stage = "external subtitle seek"
+            guard await full.seek(8.5), full.captions.visible == "Última secuencia" else { return }
+            full.player.play()
             stage = "player gain, mute and rate"
             full.setLevel(0.25)
             full.toggleMute()
@@ -124,6 +158,9 @@ import Foundation
             stage = "resume at checkpoint"
             await full.open(saved, url: copy, library: library, language: "en")
             guard full.ready, abs(full.player.currentTime().seconds - 4) < 0.5 else { return }
+            stage = "restored external subtitle"
+            full.captions.refresh()
+            guard full.captions.file?.delay == -0.5, full.captions.visible == "Barras de color" else { return }
             stage = "natural completion and watched state"
             guard await full.seek(10.5) else { return }
             full.player.play()
@@ -148,6 +185,8 @@ import Foundation
             guard full.player.currentTime().seconds < 3, full.player.rate > 0 else { return }
             full.close()
             library.remove(imported)
+            stage = "subtitle cleanup"
+            guard try db.subtitle(imported.id) == nil, FileManager.default.fileExists(atPath: vtt.path) else { return }
             guard library.error == nil, Set(library.movies.map(\.id)) == before else { return }
             stage = "PASS"
         } catch {

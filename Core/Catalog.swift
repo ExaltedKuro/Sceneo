@@ -63,7 +63,13 @@ final class Catalog {
     CREATE TRIGGER IF NOT EXISTS schedule_removal AFTER DELETE ON movies BEGIN
         INSERT OR IGNORE INTO pending_removals(id) VALUES(OLD.id);
     END;
-    PRAGMA user_version = 4;
+    CREATE TABLE IF NOT EXISTS subtitles(
+        movie TEXT PRIMARY KEY NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, body TEXT NOT NULL,
+        delay REAL NOT NULL CHECK(delay BETWEEN -30 AND 30),
+        enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+    );
+    PRAGMA user_version = 5;
     COMMIT;
     """
 
@@ -75,7 +81,7 @@ final class Catalog {
         }
         db = handle
         try query("PRAGMA user_version") { row in
-            guard sqlite3_column_int(row, 0) <= 4 else { throw Failure.database }
+            guard sqlite3_column_int(row, 0) <= 5 else { throw Failure.database }
         }
         guard sqlite3_exec(db, "PRAGMA foreign_keys = ON", nil, nil, nil) == SQLITE_OK,
               sqlite3_exec(db, Self.schema, nil, nil, nil) == SQLITE_OK else { throw Failure.database }
@@ -104,6 +110,29 @@ final class Catalog {
 
     func add(id: String, title: String) throws {
         try query("INSERT INTO movies(id,title) VALUES(?,?)", [id, title])
+    }
+
+    func attach(_ file: SubtitleFile, to id: String) throws {
+        try query("INSERT OR REPLACE INTO subtitles(movie,name,body,delay,enabled) VALUES(?,?,?,?,?)",
+                  [id, file.name, file.text, String(file.delay), file.enabled ? "1" : "0"])
+    }
+
+    func subtitle(_ id: String) throws -> SubtitleFile? {
+        var result: SubtitleFile?
+        try query("SELECT name,body,delay,enabled FROM subtitles WHERE movie=?", [id]) { row in
+            result = SubtitleFile(name: String(cString: sqlite3_column_text(row, 0)),
+                                  text: String(cString: sqlite3_column_text(row, 1)),
+                                  delay: sqlite3_column_double(row, 2), enabled: sqlite3_column_int(row, 3) != 0)
+        }
+        return result
+    }
+
+    func adjustSubtitle(_ id: String, delay: Double, enabled: Bool) throws {
+        try query("UPDATE subtitles SET delay=?,enabled=? WHERE movie=?", [String(delay), enabled ? "1" : "0", id])
+    }
+
+    func detachSubtitle(_ id: String) throws {
+        try query("DELETE FROM subtitles WHERE movie=?", [id])
     }
     // Movie deletion and its pending file cleanup are committed atomically.
     func removeCopy(_ id: String) throws {

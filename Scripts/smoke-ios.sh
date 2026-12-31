@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 app=".build/ios/Build/Products/Debug-iphonesimulator/Sceneo.app"
 test -d "$app"
 bundle=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist")
-cp TestMedia/contrast.mp4 TestMedia/playback.mp4 "$app/"
+cp TestMedia/contrast.mp4 TestMedia/playback.mp4 TestMedia/english.srt TestMedia/spanish.vtt "$app/"
 families=(iPhone iPad)
 if [[ $# -gt 0 ]]; then families=("$@"); fi
 for family in "${families[@]}"; do

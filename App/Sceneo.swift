@@ -143,6 +143,7 @@ struct Root: View {
     @State private var selection: SectionID? = .home
     @State private var picker = false
     @AppStorage("audioLanguage") private var audioLanguage = ""
+    @AppStorage("subtitleLanguage") private var subtitleLanguage = ""
     @AppStorage("skipSeconds") private var skipSeconds = 10
     @AppStorage("profile") private var profile = AnalysisProfile.automatic.rawValue
     @AppStorage("previewLength") private var length = 20
@@ -222,6 +223,13 @@ struct Root: View {
                         Section("Playback") {
                             Picker("Preferred audio", selection: $audioLanguage) {
                                 Text("Automatic").tag("")
+                                ForEach(["ar","zh","en","fr","de","hi","it","ja","ko","pt","es"], id: \.self) { code in
+                                    Text(Locale.current.localizedString(forLanguageCode: code) ?? code).tag(code)
+                                }
+                            }
+                            Picker("Embedded subtitles", selection: $subtitleLanguage) {
+                                Text("Automatic").tag("")
+                                Text("Off").tag("off")
                                 ForEach(["ar","zh","en","fr","de","hi","it","ja","ko","pt","es"], id: \.self) { code in
                                     Text(Locale.current.localizedString(forLanguageCode: code) ?? code).tag(code)
                                 }

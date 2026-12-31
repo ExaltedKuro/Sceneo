@@ -142,6 +142,8 @@ struct FullPlayer: View {
     @AppStorage("skipSeconds") private var skip = 10
     @State private var attempt = 0
     @State private var audioOptions = false
+    @State private var subtitleOptions = false
+    @AppStorage("subtitleLanguage") private var subtitleLanguage = ""
     @State private var marks = [Bookmark]()
     @State private var naming = false
     @State private var label = ""
@@ -165,6 +167,9 @@ struct FullPlayer: View {
             Spacer()
             Button { audioOptions = true } label: {
                 Label("Audio options", systemImage: session.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            }.labelStyle(.iconOnly)
+            Button { subtitleOptions = true } label: {
+                Label("Subtitles", systemImage: "captions.bubble")
             }.labelStyle(.iconOnly)
             Button { session.repeatOne.toggle() } label: {
                 Image(systemName: session.repeatOne ? "repeat.1.circle.fill" : "repeat.1")
@@ -224,7 +229,9 @@ struct FullPlayer: View {
                     Button("Retry") { attempt += 1 }
                 }
             } else {
-                VideoPlayer(player: session.player)
+                VideoPlayer(player: session.player) {
+                    CaptionOverlay(captions: session.captions)
+                }
                     .overlay { if !session.ready { ProgressView("Opening video…") } }
                 HStack(spacing: 36) {
                     skipButton(-skip)
@@ -239,6 +246,9 @@ struct FullPlayer: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $subtitleOptions) {
+            CaptionSettings(captions: session.captions, session: session)
+        }
         .sheet(isPresented: $audioOptions) {
             NavigationStack {
                 Form {
@@ -272,7 +282,7 @@ struct FullPlayer: View {
         .task(id: attempt) {
             refreshMarks()
             let latest = library.movies.first { $0.id == movie.id } ?? movie
-            await session.open(latest, url: url, library: library, language: language)
+            await session.open(latest, url: url, library: library, language: language, subtitleLanguage: subtitleLanguage)
         }
         .task(id: session.ready) {
             guard session.ready else { return }

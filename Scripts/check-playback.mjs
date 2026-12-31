@@ -27,3 +27,9 @@ const pixels = decode('-map','0:v:0','-vf','scale=32:18','-pix_fmt','gray','-f',
 assert.equal(pixels.length,32*18*180)
 assert(!pixels.subarray(0,576).equals(pixels.subarray(-576)))
 console.log('180 H.264 frames and both AAC streams decoded')
+for(const [language,line] of [['eng','Color bars'],['spa','Barras de color']]){
+  const text = decode('-map', '0:s:m:language:'+language, '-f', 'srt').toString('utf8')
+  assert(text.includes(line))
+  assert(text.includes('00:00:04,000 --> 00:00:07,500'))
+}
+console.log('English and Spanish embedded subtitle text and timing passed')

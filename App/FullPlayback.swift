@@ -4,6 +4,7 @@ import Foundation
 
 @MainActor final class FullPlayback: ObservableObject {
     let player = AVPlayer()
+    let captions = CaptionController()
     @Published private(set) var ready = false
     @Published private(set) var failure: String?
     @Published private(set) var tracks: [String] = []
@@ -23,7 +24,7 @@ import Foundation
     private var activeSession = false
     private static weak var current: FullPlayback?
 
-    func open(_ movie: Movie, url: URL, library: Library, language: String) async {
+    func open(_ movie: Movie, url: URL, library: Library, language: String, subtitleLanguage: String = "") async {
         if let other = Self.current, other !== self {
             other.close()
             other.failure = "Playback moved to another window."
@@ -57,6 +58,8 @@ import Foundation
                     syncSelection()
                 }
             }
+            await captions.connect(player: player, item: item, id: movie.id, catalog: library.catalog, language: subtitleLanguage)
+            guard !Task.isCancelled, player.currentItem === item else { return }
             let start = PlaybackPolicy.resume(movie.position, duration: duration.seconds)
             if start > 0 {
                 let ok = await player.seek(to: CMTime(seconds: start, preferredTimescale: 600),
@@ -116,6 +119,7 @@ import Foundation
                                    toleranceBefore: .zero, toleranceAfter: .zero)
         guard ok, player.currentItem === item else { return false }
         finished = target >= item.duration.seconds
+        captions.refresh()
         return true
     }
 
@@ -156,6 +160,7 @@ import Foundation
         }
         listen(AVPlayerItem.mediaSelectionDidChangeNotification, object: item) { model, _ in
             model.syncSelection()
+            model.captions.sync()
         }
         listen(AVAudioSession.routeChangeNotification) { model, note in
             if let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
@@ -208,6 +213,7 @@ import Foundation
 
     func close() {
         observers.removeAll()
+        captions.disconnect()
         checkpoint()
         ready = false
         player.pause()
