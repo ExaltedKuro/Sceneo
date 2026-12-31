@@ -106,27 +106,29 @@ import Foundation
             stage = "embedded subtitle selection (\(full.captions.tracks.count) tracks)"
             full.player.pause()
             guard let legible = try await item.asset.loadMediaSelectionGroup(for: .legible),
-                  full.captions.tracks.count == 2 else { return }
+                  let english = full.captions.index(for: "en"),
+                  let spanish = full.captions.index(for: "es"), english != spanish else { return }
             func subtitleTag() -> String {
                 let selected = item.currentMediaSelection.selectedMediaOption(in: legible)
                 return selected?.extendedLanguageTag ?? selected?.locale?.identifier ?? ""
             }
             stage += " / " + subtitleTag()
-            guard subtitleTag().hasPrefix("es"), let spanish = full.captions.selected else { return }
-            let english = 1 - spanish
+            guard subtitleTag().hasPrefix("es"), full.captions.selected == spanish else { return }
             full.captions.choose(english)
             try await Task.sleep(for: .milliseconds(300))
             stage = "switch embedded subtitles without changing audio"
-            guard subtitleTag().hasPrefix("en"), selectedTag().hasPrefix("en") else { return }
+            guard subtitleTag().hasPrefix("en"), full.captions.selected == english,
+                  selectedTag().hasPrefix("en") else { return }
             stage = "external SRT"
             guard let srt = Bundle.main.url(forResource: "english", withExtension: "srt"),
                   let vtt = Bundle.main.url(forResource: "spanish", withExtension: "vtt") else { return }
             await full.captions.load(srt)
-            guard await full.seek(4.5), full.captions.visible == "Color bars",
+            guard await full.seek(4.75), full.captions.visible == "Color bars",
                   full.captions.selected == nil else { return }
             stage = "delay and overlapping external and embedded tracks"
             full.captions.adjust(delay: 1, enabled: true)
             guard full.captions.visible.isEmpty else { return }
+            stage = "WebVTT with embedded English"
             await full.captions.load(vtt)
             full.captions.choose(english)
             try await Task.sleep(for: .milliseconds(300))

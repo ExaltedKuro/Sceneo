@@ -30,10 +30,11 @@ import UniformTypeIdentifiers
         if let embedded {
             group = embedded
             options = embedded.options.filter { $0.isPlayable }
-            tracks = options.map { $0.displayName }
-            let tags = options.map { $0.extendedLanguageTag ?? $0.locale?.identifier ?? "" }
+            tracks = options.map {
+                $0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) ? $0.displayName + " (forced only)" : $0.displayName
+            }
             if language == "off" { choose(nil) }
-            else if let index = PlaybackPolicy.match(language, in: tags) { choose(index) }
+            else if let index = index(for: language) { choose(index) }
             else { sync() }
         }
         do {
@@ -48,6 +49,12 @@ import UniformTypeIdentifiers
         } catch {
             if self.item === item { self.error = "Could not restore the saved subtitles." }
         }
+    }
+
+    func index(for language: String) -> Int? {
+        let tags = options.map { $0.extendedLanguageTag ?? $0.locale?.identifier ?? "" }
+        let full = options.indices.map { options[$0].hasMediaCharacteristic(.containsOnlyForcedSubtitles) ? "" : tags[$0] }
+        return PlaybackPolicy.match(language, in: full) ?? PlaybackPolicy.match(language, in: tags)
     }
 
     func choose(_ index: Int?) {

@@ -19,8 +19,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Test core and build for simulator
+        id: build
         run: sh Scripts/verify-mac.sh
       - name: Check iPhone playback, audio, subtitles and cleanup
         run: bash Scripts/smoke-ios.sh iPhone
       - name: Check iPad playback, audio, subtitles and cleanup
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash Scripts/smoke-ios.sh iPad
