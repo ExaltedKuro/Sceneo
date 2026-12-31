@@ -10,7 +10,15 @@ import UniformTypeIdentifiers
 
     private let memory: Bool
     private let network: Bool
+    private let shareID: UUID?
+
+    func recordPlayback(_ id: String, stream: NetworkStream?) {
+        guard !memory, let movie = movies.first(where: { $0.id == id }),
+              (shareID == nil) == (stream == nil) else { return }
+        WatchHistory.shared.record(movie, share: shareID, remote: stream?.source, stream: stream)
+    }
     init(memory: Bool = false, share: SharedFolder? = nil) {
+        shareID = share?.id
         network = memory || share != nil
         self.memory = memory
         if let share {
@@ -71,6 +79,7 @@ import UniformTypeIdentifiers
         }
         do {
             try catalog.removeCopy(movie.id)
+            WatchHistory.shared.remove(local: movie.id)
             movies.removeAll { $0.id == movie.id }
             cleanRemovedFiles()
         } catch { self.error = "Could not remove this movie." }
@@ -174,10 +183,25 @@ struct Root: View {
     @State private var picker = false
     @State private var network = false
     @State private var addingSMB = false
-    @State private var savedFolder: SharedFolder?
+    @EnvironmentObject private var shares: SharedFolders
+    @AppStorage("activeFolder") private var folderID = ""
+    @State private var path = [URL]()
+    @State private var replay: WatchedVideo?
+
+    @State private var browserID = UUID()
+
+    private func selectFolder(_ folder: SharedFolder, _ stack: [URL]) {
+        remember(folder, stack)
+        browserID = UUID()
+    }
+
+    private func remember(_ folder: SharedFolder, _ stack: [URL]) {
+        folderID = folder.id.uuidString
+        path = stack
+    }
 
     private var networkShelf: some View {
-        FolderShelf(open: { savedFolder = $0 }, add: { addingSMB = true })
+        FolderShelf(open: { remember($0, [$0.root]) }, add: { addingSMB = true })
     }
     @AppStorage("audioLanguage") private var audioLanguage = ""
     @AppStorage("subtitleLanguage") private var subtitleLanguage = ""
@@ -234,18 +258,23 @@ struct Root: View {
                     List(SectionID.allCases, selection: $selection) { section in
                         NavigationLink(value: section) { Label(section.rawValue, systemImage: section.icon) }
                     }.navigationTitle("Sceneo")
-                } detail: { page(selection ?? .home).id(selection) }
+                } detail: { destination(selection ?? .home).id(selection) }
             } else {
-                TabView {
+                TabView(selection: $selection) {
                     ForEach(SectionID.allCases) { section in
-                        page(section).tabItem { Label(section.rawValue, systemImage: section.icon) }
+                        destination(section).tag(Optional(section)).tabItem { Label(section.rawValue, systemImage: section.icon) }
                     }
                 }
             }
         }
-        .sheet(isPresented: $network) { NetworkBrowser() }
-        .sheet(isPresented: $addingSMB) { NetworkBrowser(source: .smb) }
-        .sheet(item: $savedFolder) { NetworkBrowser(saved: $0) }
+        .onAppear { WatchHistory.shared.migrate(library, shares: shares.items) }
+        .sheet(isPresented: $network) { NetworkBrowser(onFolder: selectFolder) }
+        .sheet(isPresented: $addingSMB) { NetworkBrowser(source: .smb, onFolder: selectFolder) }
+        .sheet(item: $replay) { video in
+            if let folder = shares.items.first(where: { $0.id == video.shareID }) {
+                NetworkBrowser(saved: folder, target: video.remote, onFolder: selectFolder)
+            }
+        }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.movie]) { result in
             switch result {
             case .success(let source): Task { await library.add(source) }
@@ -258,34 +287,17 @@ struct Root: View {
         } message: { Text(library.error ?? "") }
     }
 
+    @ViewBuilder private func destination(_ section: SectionID) -> some View {
+        if section == .library, let folder = shares.items.first(where: { $0.id.uuidString == folderID }) {
+            NetworkBrowser(saved: folder, initial: path, onFolder: remember, close: {
+                folderID = ""
+                path = []
+            }).id(browserID)
+        } else { page(section) }
+    }
+
     private var homePage: some View {
-        List {
-            let unfinished = library.movies.filter { $0.position > 0 }
-            let featured = unfinished.first ?? library.movies.first
-            if let hero = featured {
-                NavigationLink { Details(id: hero.id) } label: {
-                    SpotlightCard(movie: hero, url: library.url(hero))
-                }.listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-            } else {
-                Section {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Label("Your cinema", systemImage: "film.stack.fill").font(.title.bold())
-                        Text("Connect a shared folder below or import a video to watch offline.")
-                        importButton.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.indigo)
-                    }.foregroundStyle(.white).padding(.vertical, 16)
-                }.listRowBackground(LinearGradient(colors: [.indigo, .black], startPoint: .topLeading, endPoint: .bottomTrailing))
-            }
-            networkShelf
-            let queued = library.movies.filter(\.queued)
-            let favorites = library.movies.filter(\.favorite)
-            if unfinished.count > 1 { Section("Continue watching") { rows(Array(unfinished.dropFirst())) } }
-            if !queued.isEmpty { Section("Watchlist") { rows(queued) } }
-            if library.movies.count > 1 {
-                let recent = library.movies.prefix(9).filter { $0.id != featured?.id }
-                Section("Recently added") { rows(Array(recent.prefix(8))) }
-            }
-            if !favorites.isEmpty { Section("Favorites") { rows(favorites) } }
-        }
+        WatchShelf(history: .shared, open: { replay = $0 }, browse: { selection = .library })
     }
 
     func page(_ section: SectionID) -> some View {
@@ -367,7 +379,7 @@ struct Root: View {
                 Details(id: movie.id)
             } label: {
                 HStack {
-                    Artwork(url: library.url(movie)).frame(width: 96, height: 58)
+                    Artwork(url: library.url(movie)).frame(width: 136, height: 77)
                         .clipShape(RoundedRectangle(cornerRadius: 9))
                         .overlay(alignment: .topTrailing) {
                             if movie.favorite { Image(systemName: "heart.fill").foregroundStyle(.pink).padding(5) }

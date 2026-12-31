@@ -14,7 +14,18 @@ struct NetworkBrowser: View {
     @State private var search = ""
     @State private var started = false
 
-    init(saved: SharedFolder? = nil, source: SourceKind = .direct) {
+    let initial: [URL]
+    let target: URL?
+    let onFolder: (SharedFolder, [URL]) -> Void
+    let close: (() -> Void)?
+
+    init(saved: SharedFolder? = nil, source: SourceKind = .direct, initial: [URL] = [],
+         target: URL? = nil, onFolder: @escaping (SharedFolder, [URL]) -> Void,
+         close: (() -> Void)? = nil) {
+        self.initial = initial
+        self.target = target
+        self.onFolder = onFolder
+        self.close = close
         self.saved = saved
         _kind = State(initialValue: saved == nil ? source : .smb)
     }
@@ -50,8 +61,8 @@ struct NetworkBrowser: View {
                             }
                         }
                         Button("Refresh", systemImage: "arrow.clockwise") { browse(connection, current) }
-                        Button("Disconnect", role: .destructive) {
-                            if saved != nil { dismiss() } else { reset() }
+                        if close == nil && saved == nil {
+                            Button("Disconnect", role: .destructive) { reset() }
                         }
                     } header: { Text(current.host ?? "Server") }
                     Section(folders.count > 1 ? current.lastPathComponent : "Files") {
@@ -65,8 +76,19 @@ struct NetworkBrowser: View {
                                 if entry.folder { browse(connection, entry.url) }
                                 else { play(connection, entry.url) }
                             } label: {
-                                Label(entry.name, systemImage: entry.folder ? "folder.fill" : (playable ? "play.rectangle.fill" : "doc"))
-                                    .lineLimit(2)
+                                if kind == .smb && playable && !entry.folder {
+                                    HStack(spacing: 14) {
+                                        Artwork(url: entry.url, connection: connection)
+                                            .frame(width: 136, height: 77)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        Text(entry.name).font(.headline).lineLimit(3)
+                                            .multilineTextAlignment(.leading).foregroundStyle(.primary)
+                                        Spacer(minLength: 0)
+                                    }.padding(.vertical, 4)
+                                } else {
+                                    Label(entry.name, systemImage: entry.folder ? "folder.fill" : (playable ? "play.rectangle.fill" : "doc"))
+                                        .lineLimit(2).padding(.vertical, 6)
+                                }
                             }.disabled(!entry.folder && !playable)
                         }
                     }
@@ -111,6 +133,7 @@ struct NetworkBrowser: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .id(folders.last)
             .disabled(operation != nil)
             .overlay {
                 if operation != nil {
@@ -120,7 +143,7 @@ struct NetworkBrowser: View {
                     }.padding(28).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
                 }
             }
-            .navigationTitle(share?.title ?? saved?.title ?? "Network")
+            .navigationTitle(folders.count > 1 ? (folders.last?.lastPathComponent ?? "Folder") : (share?.title ?? saved?.title ?? "Network"))
             .task {
                 guard !started, let saved else { return }
                 started = true
@@ -135,7 +158,13 @@ struct NetworkBrowser: View {
                 }
                 connect(restoring: true)
             }
-            .toolbar { Button("Done") { cancel(); dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let close {
+                        Button("Libraries", systemImage: "chevron.left") { cancel(); close() }.labelStyle(.titleAndIcon)
+                    } else { Button("Done") { cancel(); dismiss() } }
+                }
+            }
             .interactiveDismissDisabled(operation != nil)
             .fullScreenCover(item: $active) { selection in
                 if share != nil {
@@ -212,7 +241,21 @@ struct NetworkBrowser: View {
             if kind == .direct {
                 try await open(server, server.root)
             } else {
-                let items = try await server.list(server.root)
+                var stack = initial.first == server.root ? initial : [server.root]
+                if let target {
+                    let rootDepth = server.root.pathComponents.count
+                    let parent = target.deletingLastPathComponent()
+                    for component in parent.pathComponents.dropFirst(rootDepth) {
+                        if let base = stack.last { stack.append(base.appendingPathComponent(component, isDirectory: true)) }
+                    }
+                }
+                let items: [NetworkEntry]
+                do { items = try await server.list(stack.last ?? server.root) }
+                catch {
+                    guard stack.count > 1, !Task.isCancelled else { throw error }
+                    stack = [server.root]
+                    items = try await server.list(server.root)
+                }
                 try Task.checkCancellation()
                 if kind == .smb {
                     if restoring { share = saved }
@@ -224,8 +267,10 @@ struct NetworkBrowser: View {
                 }
                 connection = server
                 entries = items
-                folders = [server.root]
+                folders = stack
                 password = ""
+                if let share { onFolder(share, stack) }
+                if let target { try await open(server, target) }
             }
         }
     }
@@ -238,6 +283,7 @@ struct NetworkBrowser: View {
             if url != folders.last {
                 search = ""
                 if up { folders.removeLast() } else { folders.append(url) }
+                if let share { onFolder(share, folders) }
             }
         }
     }

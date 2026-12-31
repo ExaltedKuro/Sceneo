@@ -12,6 +12,18 @@ import Foundation
         let token = UUID()
         defer { preview.stop(token) }
         do {
+            stage = "watch history"
+            let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let history = WatchHistory(file: file)
+            for n in Array(0...21) + [3] {
+                let record = Movie(id: String(n), title: "Test", position: 0, favorite: false,
+                                   watched: true, queued: false, collection: "", tags: "")
+                history.record(record, share: nil, remote: nil)
+            }
+            let restored = WatchHistory(file: file)
+            guard restored.items.count == 20, restored.items.first?.movieID == "3",
+                  restored.items.last?.movieID == "2", Set(restored.items.map(\.movieID)).count == 20 else { return }
             stage = "import"
             let original = try Data(contentsOf: source)
             let before = Set(library.movies.map(\.id))

@@ -167,7 +167,7 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     let playbackURL: URL
     let title: String
     private let connection: NetworkConnection
-    private let source: URL
+    let source: URL
     private let revision: String?
     private var jobs = [ObjectIdentifier: Task<Void, Never>]()
     private var recent: (range: Range<Int64>, bytes: Data)?

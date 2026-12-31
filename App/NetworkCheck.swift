@@ -82,6 +82,8 @@ import AVFoundation
                     let memory = Library(memory: saved == nil, share: saved)
                     let movie = try memory.networkMovie(id: stream.mediaID, title: stream.title)
                     if saved != nil {
+                        stage = "SMB midpoint artwork"
+                        guard await Stills.shared.frame(url, connection: server) != nil else { errors.append(stage); continue }
                         stage = "SMB muted preview"
                         let preview = Preview()
                         defer { preview.stop() }
@@ -92,6 +94,7 @@ import AVFoundation
                             try await Task.sleep(for: .milliseconds(100))
                         }
                         guard preview.player?.isMuted == true, (preview.player?.currentTime().seconds ?? 0) > 0.15,
+                              !WatchHistory.shared.items.contains(where: { $0.movieID == movie.id }),
                               try memory.catalog?.movie(id: movie.id)?.position == 0 else {
                             errors.append(stage + " " + preview.message); continue
                         }
@@ -130,6 +133,15 @@ import AVFoundation
                         continue
                     }
                     if let saved {
+                        stage = "SMB history and poster"
+                        guard let card = WatchHistory().items.first, card.shareID == saved.id, card.remote == url else {
+                            errors.append(stage); continue
+                        }
+                        for _ in 0..<50 {
+                            if FileManager.default.fileExists(atPath: card.poster.path) { break }
+                            try await Task.sleep(for: .milliseconds(100))
+                        }
+                        guard await Stills.shared.frame(card.poster, poster: true) != nil else { errors.append(stage); continue }
                         stage = "SMB resume after reopening"
                         let reopened = try await server.open(url)
                         let record = try Library(share: saved).networkMovie(id: reopened.mediaID, title: reopened.title)

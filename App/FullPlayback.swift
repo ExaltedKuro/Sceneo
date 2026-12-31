@@ -216,7 +216,10 @@ import Foundation
             }.store(in: &observers)
         player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)
             .sink { [weak self] status in
-                if status == .playing { self?.finished = false }
+                if status == .playing, let self, self.ready, let id = self.movieID {
+                    self.finished = false
+                    self.library?.recordPlayback(id, stream: self.network)
+                }
                 if status == .paused { self?.checkpoint() }
             }.store(in: &observers)
     }
