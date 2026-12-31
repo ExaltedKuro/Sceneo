@@ -240,7 +240,8 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     private var blockLimit = 2
     private static let block: Int64 = 262144
 
-    @MainActor func enablePlaybackCache() { blockLimit = 32 }
+    // Up to 16 MiB during full playback. Retain more recently played ranges for short rewinds.
+    @MainActor func enablePlaybackCache() { blockLimit = 64 }
 
     // Align playback reads so a nearby seek can reuse an earlier block.
     // Probes and artwork continue to request only the bytes they need.

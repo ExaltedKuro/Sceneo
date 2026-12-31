@@ -2,6 +2,24 @@ import XCTest
 @testable import SceneoCore
 
 final class CoreTests: XCTestCase {
+    func testPlayerAndFolderGestures() {
+        XCTAssertTrue(PlaybackPolicy.dismissSwipe(start: 620, width: 800, dx: 20, dy: 130))
+        XCTAssertFalse(PlaybackPolicy.dismissSwipe(start: 200, width: 800, dx: 0, dy: 220))
+        XCTAssertFalse(PlaybackPolicy.dismissSwipe(start: 620, width: 800, dx: 5, dy: -150))
+        XCTAssertFalse(PlaybackPolicy.dismissSwipe(start: 620, width: 800, dx: 110, dy: 120))
+        XCTAssertTrue(PlaybackPolicy.backSwipe(start: 75, width: 390, dx: 110, dy: 25))
+        XCTAssertFalse(PlaybackPolicy.backSwipe(start: 370, width: 390, dx: 110, dy: 5))
+        XCTAssertFalse(PlaybackPolicy.backSwipe(start: 50, width: 390, dx: 100, dy: 145))
+    }
+
+    func testInteractiveSeekWindows() {
+        XCTAssertEqual(PlaybackPolicy.seekWindow(target: 0, duration: 120, skip: true, network: true), 0)
+        XCTAssertEqual(PlaybackPolicy.seekWindow(target: 120, duration: 120, skip: true, network: true), 0)
+        XCTAssertEqual(PlaybackPolicy.seekWindow(target: 119.95, duration: 120, skip: true, network: true), 0.05, accuracy: 0.001)
+        XCTAssertLessThan(PlaybackPolicy.seekWindow(target: 30, duration: 120, skip: false, network: true),
+                          PlaybackPolicy.seekWindow(target: 30, duration: 120, skip: true, network: true))
+    }
+
     func testDoubleTapZones() {
         XCTAssertEqual(PlaybackPolicy.tapOffset(fraction: 0.12, interval: 15), -15)
         XCTAssertEqual(PlaybackPolicy.tapOffset(fraction: 0.5, interval: 15), 0)

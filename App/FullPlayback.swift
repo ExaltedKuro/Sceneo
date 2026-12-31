@@ -145,18 +145,17 @@ import Foundation
         guard let duration,
               let target = PlaybackPolicy.jump(current: player.currentTime().seconds, pending: pendingPosition,
                                                by: delta, duration: duration) else { return }
-        requestPosition(target)
+        requestPosition(target, skip: true)
     }
 
-    func requestPosition(_ seconds: Double) {
+    func requestPosition(_ seconds: Double, skip: Bool = false) {
         guard ready, let item = player.currentItem, item.status == .readyToPlay,
               let target = PlaybackPolicy.target(seconds, duration: playbackDuration(item)) else { return }
-        let replacing = pendingPosition != nil
         let token = beginSeek(target)
         seekJob = Task { [weak self] in
-            if replacing { try? await Task.sleep(for: .milliseconds(45)) }
+            // Superseded tasks bail before issuing a decoder request. No fixed debounce.
             guard let self, !Task.isCancelled, self.seekID == token else { return }
-            _ = await self.move(to: target, item: item, token: token, interactive: true)
+            _ = await self.move(to: target, item: item, token: token, interactive: true, skip: skip)
         }
     }
 
@@ -186,10 +185,11 @@ import Foundation
         return await move(to: target, item: item, token: token, interactive: false)
     }
 
-    private func move(to target: Double, item: AVPlayerItem, token: UUID, interactive: Bool) async -> Bool {
+    private func move(to target: Double, item: AVPlayerItem, token: UUID, interactive: Bool, skip: Bool = false) async -> Bool {
         let end = playbackDuration(item)
-        let tolerance = interactive && target > 0 && target < end
-            ? CMTime(seconds: 0.12, preferredTimescale: 600) : .zero
+        let window = interactive ? PlaybackPolicy.seekWindow(target: target, duration: end,
+                                                            skip: skip, network: network != nil) : 0
+        let tolerance = CMTime(seconds: window, preferredTimescale: 600)
         let ok = await player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                                    toleranceBefore: tolerance, toleranceAfter: tolerance)
         guard seekID == token, player.currentItem === item, ready else { return false }

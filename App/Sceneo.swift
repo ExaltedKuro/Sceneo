@@ -191,7 +191,7 @@ import UniformTypeIdentifiers
     var body: some SwiftUI.Scene {
         WindowGroup {
             PrivateScene {
-            Root().environmentObject(downloads).environmentObject(cloud).environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
+            Root().environment(\.previewRevision, index.previewRevision).environmentObject(downloads).environmentObject(cloud).environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
                 .preferredColorScheme(.dark).tint(Cinema.lilac)
                 .task(id: shares.items) { await saved.reload(shares.items) }
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
@@ -288,6 +288,7 @@ struct Root: View {
                 Text("All videos").tag(true)
                 Text("Sources & imports").tag(false)
             }.pickerStyle(.segmented).padding(.horizontal).padding(.bottom, 8)
+            PreviewBatchButton()
             if unified {
                 AllVideos()
             } else if library.movies.isEmpty {
@@ -719,6 +720,7 @@ struct Details: View {
             }
             .background { NightBackdrop() }
             .navigationBarTitleDisplayMode(.inline)
+            .swipeBack(enabled: !playing && !organizing) { dismiss() }
             .task(id: id) {
                 guard !opened else { return }
                 let source = PreviewMedia(url, stream: stream)
@@ -740,7 +742,7 @@ struct Details: View {
             .onDisappear { preview.stop(token) }
             .fullScreenCover(isPresented: $playing) {
                 Screening(item: PlayItem(movie: movie, library: library, url: url, stream: stream),
-                          queue: queue ?? (external == nil && stream == nil ? PlayQueue.device(library) : nil))
+                          queue: queue ?? (external == nil && stream == nil ? PlayQueue.device(library) : nil), presented: $playing)
             }
         }
     }

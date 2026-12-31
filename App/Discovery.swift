@@ -69,7 +69,110 @@ struct LibraryHit: Identifiable {
     }
 }
 
+private enum PreviewRevision: EnvironmentKey {
+    static let defaultValue = 0
+}
+
+extension EnvironmentValues {
+    var previewRevision: Int {
+        get { self[PreviewRevision.self] }
+        set { self[PreviewRevision.self] = newValue }
+    }
+}
+
+extension DriveEntry {
+    func poster(_ session: UUID) -> IndexedPath {
+        IndexedPath(source: session, parts: [id], folder: false, revision: "|\(bytes)")
+    }
+}
+
+struct PreviewBatchButton: View {
+    @EnvironmentObject private var index: MediaIndex
+    @EnvironmentObject private var shares: SharedFolders
+    @EnvironmentObject private var library: Library
+    var extraServer: NetworkConnection? = nil
+    var drive: (any AccountDrive)? = nil
+    var session: UUID? = nil
+    var temporaryFiles: CloudAccess? = nil
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if index.preparing {
+                ProgressView().controlSize(.small)
+                Text(index.status).lineLimit(2)
+                Spacer(minLength: 2)
+                Button("Stop") { index.cancel() }
+            } else {
+                Button {
+                    if index.running { index.cancel() }
+                    index.scan(shares, local: library.movies.map { library.url($0) }, artwork: true,
+                               extraServer: extraServer, drive: drive, session: session, temporaryFiles: temporaryFiles)
+                } label: {
+                    Label("Prepare all previews", systemImage: "photo.stack.fill")
+                        .font(.subheadline.bold()).foregroundStyle(Cinema.lilac).frame(minHeight: 40)
+                }.buttonStyle(.plain)
+                Spacer(minLength: 2)
+                if index.showPreviewResult { Text(index.status).lineLimit(3).multilineTextAlignment(.trailing) }
+            }
+        }.font(.caption).foregroundStyle(Cinema.silver)
+            .padding(.horizontal, 14).frame(minHeight: 42)
+            .background(Cinema.panel, in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 16).padding(.vertical, 4)
+    }
+}
+
 @MainActor final class MediaIndex: ObservableObject {
+    @Published private(set) var previewRevision = 0
+    @Published private(set) var showPreviewResult = false
+    private var directSession: UUID?
+
+    func closeDrive(_ id: UUID) {
+        let pending = directSession == id ? job : nil
+        if directSession == id { cancel() }
+        Task {
+            await pending?.value
+            await IndexDisk.shared.remove(id)
+        }
+    }
+
+    static func filePreview(_ row: IndexedPath, access: CloudAccess) async -> Bool {
+        if await Stills.shared.savedPoster(row) { return true }
+        guard let url = try? row.url(in: access.root), !Task.isCancelled,
+              await Task.detached(priority: .utility, operation: { access.resident(url) }).value else { return false }
+        defer { withExtendedLifetime(access) {} }
+        return await Stills.shared.frame(url, cloud: row, bulk: true) != nil
+    }
+
+    private func prepareDrive(_ drive: any AccountDrive, id: UUID, token: UUID) async -> (Int, Int, Int) {
+        var pending: [String?] = [nil]
+        var seen = Set<String>()
+        var total = 0, ready = 0, failed = 0
+        while !pending.isEmpty && !Task.isCancelled {
+            let parent = pending.removeLast()
+            do {
+                while FullPlayback.isBusy { try await Task.sleep(for: .milliseconds(400)) }
+                let entries = try await drive.list(parent)
+                for file in entries where seen.insert(file.id).inserted {
+                    try Task.checkCancellation()
+                    if file.folder { pending.append(file.id); continue }
+                    guard file.bytes > 0, NetworkBrowser.isVideo(file.url) else { continue }
+                    total += 1
+                    let row = file.poster(id)
+                    if await Stills.shared.savedPoster(row) { ready += 1; continue }
+                    let stream = NetworkStream(url: file.url, length: file.bytes, revision: nil) { range in
+                        try await drive.read(file, range)
+                    }
+                    if await Stills.shared.frame(file.url, stream: stream, cloud: row, bulk: true) != nil { ready += 1 }
+                    guard generation == token else { break }
+                    status = "\(ready) drive previews ready"
+                    if total.isMultiple(of: 12) { previewRevision += 1 }
+                }
+            } catch { failed += 1 }
+        }
+        return (ready, total, failed)
+    }
+
+
     @Published private(set) var hits = [LibraryHit]()
     @Published private(set) var running = false
     @Published private(set) var status = ""
@@ -123,8 +226,12 @@ struct LibraryHit: Identifiable {
 
     static func cloudRows(_ link: CloudLink) async throws -> [IndexedPath] {
         let (grant, _) = try await Task.detached { try CloudAccess.restore(link) }.value
-        if !link.folder {
-            return NetworkBrowser.isVideo(grant.root) ? [IndexedPath(source: link.id, parts: [], folder: false, revision: "")] : []
+        return try await fileRows(grant, id: link.id, folder: link.folder)
+    }
+
+    private static func fileRows(_ grant: CloudAccess, id: UUID, folder: Bool) async throws -> [IndexedPath] {
+        if !folder {
+            return NetworkBrowser.isVideo(grant.root) ? [IndexedPath(source: id, parts: [], folder: false, revision: "")] : []
         }
         var result = [IndexedPath]()
         var pending: [(URL, [String])] = [(grant.root, [])]
@@ -135,7 +242,7 @@ struct LibraryHit: Identifiable {
             let entries = try await Task.detached(priority: .utility) { try grant.list(url) }.value
             for entry in entries where entry.folder || NetworkBrowser.isVideo(entry.url) {
                 let path = parts + [entry.name]
-                result.append(IndexedPath(source: link.id, parts: path, folder: entry.folder, revision: entry.revision))
+                result.append(IndexedPath(source: id, parts: path, folder: entry.folder, revision: entry.revision))
                 if entry.folder { pending.append((entry.url, path)) }
             }
         }
@@ -158,7 +265,10 @@ struct LibraryHit: Identifiable {
         job?.cancel()
         job = nil
         running = false
+        if preparing { previewRevision += 1 }
         preparing = false
+        directSession = nil
+        showPreviewResult = false
         status = "Stopped"
     }
 
@@ -195,13 +305,17 @@ struct LibraryHit: Identifiable {
         return failed
     }
 
-    func scan(_ shares: SharedFolders, local: [URL] = [], artwork: Bool = false, refresh: Bool = false) {
+    func scan(_ shares: SharedFolders, local: [URL] = [], artwork: Bool = false, refresh: Bool = false,
+              extraServer: NetworkConnection? = nil, drive: (any AccountDrive)? = nil, session: UUID? = nil,
+              temporaryFiles: CloudAccess? = nil) {
         guard !running else { return }
         let targets = shares.items.filter { refresh || artwork || !indexed.contains($0.id) }
-        let locations = cloud.filter { refresh || !indexed.contains($0.id) }
+        let locations = cloud.filter { refresh || artwork || !indexed.contains($0.id) }
         guard !targets.isEmpty || !locations.isEmpty || artwork else { return }
         running = true
         preparing = artwork
+        directSession = session
+        showPreviewResult = false
         status = artwork ? "Preparing thumbnails…" : "Searching folders…"
         unavailable = []
         cloudFailures = []
@@ -214,6 +328,36 @@ struct LibraryHit: Identifiable {
             if artwork {
                 videos = local.count
                 prepared = await Stills.shared.prepare(local.map { NetworkEntry(url: $0, folder: false) }, using: nil)
+            }
+            if artwork, let drive, let session {
+                let result = await prepareDrive(drive, id: session, token: token)
+                guard generation == token else { return }
+                prepared += result.0
+                videos += result.1
+                failures += result.2
+            }
+            if artwork, let temporaryFiles, let session {
+                do {
+                    let paths = try await Self.fileRows(temporaryFiles, id: session, folder: true)
+                    for row in paths where !row.folder {
+                        try Task.checkCancellation()
+                        videos += 1
+                        if await Self.filePreview(row, access: temporaryFiles) { prepared += 1 }
+                        guard generation == token else { return }
+                        if videos.isMultiple(of: 12) {
+                            previewRevision += 1
+                            status = "\(prepared) previews ready"
+                        }
+                    }
+                } catch { failures += 1 }
+            }
+            if artwork, let extraServer {
+                let misses = await Self.walk(extraServer, from: extraServer.root) { rows in
+                    videos += rows.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }.count
+                    prepared += await Stills.shared.prepare(rows, using: extraServer)
+                    if self.generation == token { self.status = "\(prepared) previews ready" }
+                }
+                failures += misses
             }
             for folder in targets {
                 guard generation == token else { return }
@@ -274,6 +418,19 @@ struct LibraryHit: Identifiable {
                     guard generation == token else { return }
                     rows[link.id] = snapshot
                     indexed.insert(link.id)
+                    if artwork {
+                        let (grant, _) = try await Task.detached { try CloudAccess.restore(link) }.value
+                        for row in snapshot where !row.folder {
+                            try Task.checkCancellation()
+                            videos += 1
+                            if await Self.filePreview(row, access: grant) { prepared += 1 }
+                            guard generation == token else { return }
+                            if videos.isMultiple(of: 12) {
+                                previewRevision += 1
+                                status = "\(prepared) previews ready"
+                            }
+                        }
+                    }
                 } catch {
                     guard generation == token else { return }
                     cloudFailures.append(link.title)
@@ -284,6 +441,9 @@ struct LibraryHit: Identifiable {
             guard generation == token else { return }
             status = artwork ? "\(prepared) of \(videos) thumbnails ready" : "\(rows.values.reduce(0) { $0 + $1.count }) remote items indexed"
             if failures > 0 { status += " · \(failures) inaccessible locations" }
+            if artwork { previewRevision += 1 }
+            showPreviewResult = artwork
+            directSession = nil
             preparing = false
             running = false
             job = nil
@@ -597,6 +757,7 @@ struct ViewingSettings: View {
     @AppStorage("fillScreen") private var fill = true
     @AppStorage("landscapePlayback") private var landscape = true
     @AppStorage("doubleTapSeek") private var taps = true
+    @AppStorage("swipeDismiss") private var swipeDismiss = true
     @AppStorage("swipeVolume") private var swipes = true
     @AppStorage("hideDelay") private var delay = 4
     @AppStorage("captionSize") private var captionSize = 20.0
@@ -609,7 +770,8 @@ struct ViewingSettings: View {
             Toggle("Landscape on iPhone", isOn: $landscape)
             Toggle("Fill screen (crop edges)", isOn: $fill)
             Toggle("Double-tap to skip or pause", isOn: $taps)
-            Toggle("Swipe up or down for player volume", isOn: $swipes)
+            Toggle("Left side · swipe for volume", isOn: $swipes)
+            Toggle("Right side · swipe down to close", isOn: $swipeDismiss)
             Picker("Hide controls", selection: $delay) {
                 Text("Manually").tag(0)
                 ForEach([3, 4, 6, 10], id: \.self) { Text("After \($0)s").tag($0) }
@@ -623,7 +785,7 @@ struct ViewingSettings: View {
         }
         Section {
             Toggle("Refresh saved libraries on launch", isOn: $autoIndex)
-            Text("Refresh reads folder listings from saved SMB, HTTPS WebDAV and Files locations. Cloud previews are saved when you open videos.").font(.caption)
+            Text("Refresh reads folder listings. Prepare all previews checks saved libraries, including Files videos already stored on the device.").font(.caption)
             Toggle("Prepare whole folders on open", isOn: $automatic)
             if index.running {
                 Button("Stop scan") { index.cancel() }
@@ -637,7 +799,7 @@ struct ViewingSettings: View {
             if !index.status.isEmpty { Text(index.status).font(.footnote) }
             ForEach(index.unavailable) { folder in Text("Check access to \(folder.title)").font(.caption) }
         } header: { Text("Library and storage") } footer: {
-            Text("Keep Sceneo open to prepare all videos on this device and in saved SMB folders. This reads video ranges over the network and keeps still images on your device. History covers are stored separately.")
+            Text("Keep Sceneo open while preparing previews. Network videos use data for frame extraction. Sceneo saves still images and skips cloud-only Files placeholders. For a temporary connection, start from that browser. History covers are stored separately.")
         }
         .confirmationDialog("Remove saved library thumbnails?", isPresented: $clearing) {
             Button("Clear thumbnails", role: .destructive) { Task { await Stills.shared.clear() } }

@@ -424,6 +424,10 @@ actor Stills {
         try? FileManager.default.removeItem(at: location)
     }
 
+    func savedPoster(_ row: IndexedPath) -> Bool {
+        UIImage(contentsOfFile: row.artwork.path)?.cgImage != nil
+    }
+
     func savedImage(_ entry: NetworkEntry, root: URL) -> CGImage? {
         let scope = root.absoluteString
         let key = digest(scope + "\n" + entry.url.absoluteString + entry.revision)
@@ -492,7 +496,7 @@ actor Stills {
                     return image
                 }
                 if active.count < (bulk ? 2 : 3) && (!bulk || waitingVisible == 0) {
-                    if stream != nil { break }
+                    if stream != nil && !bulk { break }
                     let busy = await FullPlayback.isBusy
                     if !busy && active.count < 3 && !active.contains(key) { break }
                     try? await Task.sleep(for: .milliseconds(500))
@@ -535,6 +539,7 @@ actor Stills {
 }
 
 struct Artwork: View {
+    @Environment(\.previewRevision) private var refresh
     let url: URL
     var connection: NetworkConnection? = nil
     var revision = ""
@@ -553,7 +558,7 @@ struct Artwork: View {
             }
             .clipped()
             .accessibilityHidden(true)
-            .task(id: url.absoluteString + revision) {
+            .task(id: url.absoluteString + revision + (poster ? String(refresh) : "")) {
                 still = nil
                 guard !Task.isCancelled else { return }
                 let image = await Stills.shared.frame(url, connection: connection, poster: poster, revision: revision)
@@ -625,6 +630,7 @@ struct GalleryTile: View {
     var connection: NetworkConnection? = nil
     var revision = ""
     var favorite = false
+    var poster = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -638,7 +644,7 @@ struct GalleryTile: View {
                         Image(systemName: icon).font(.system(size: 36, weight: .medium))
                             .foregroundStyle(violet)
                     } else {
-                        Artwork(url: url, connection: connection, revision: revision)
+                        Artwork(url: url, connection: connection, revision: revision, poster: poster)
                             .overlay(alignment: .bottomLeading) {
                                 Image(systemName: "play.fill").font(.caption.bold())
                                     .foregroundStyle(.white).padding(9)
@@ -671,14 +677,16 @@ struct TitleGrid<Item, Tile: View>: View {
     private let letters: [String]
     private let offsets: [String: Int]
     private let tile: (Item) -> Tile
+    private let motion: FolderMotion?
     @State private var first: Int?
     @State private var dragging: String?
     @State private var pinned: String?
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var width
 
-    init(_ items: [Item], title: (Item) -> String, folder: (Item) -> Bool = { _ in false }, @ViewBuilder tile: @escaping (Item) -> Tile) {
+    init(_ items: [Item], title: (Item) -> String, folder: (Item) -> Bool = { _ in false }, motion: FolderMotion? = nil, @ViewBuilder tile: @escaping (Item) -> Tile) {
         self.tile = tile
+        self.motion = motion
         let sorted = items.map { item -> (item: Item, title: String, letter: String) in
             let name = title(item).trimmingCharacters(in: .whitespacesAndNewlines)
             let initial = String(name.prefix(1)).folding(options: [.diacriticInsensitive, .widthInsensitive],
@@ -734,7 +742,18 @@ struct TitleGrid<Item, Tile: View>: View {
                 if pinned != nil { pinned = nil }
             })
             .onChange(of: letters) { _, _ in pinned = nil }
+            .onAppear {
+                if let origin = motion?.restore,
+                   let row = tiles.firstIndex(where: { $0.title == origin.name && $0.letter == "⌑" }) {
+                    proxy.scrollTo(row, anchor: UnitPoint(x: 0.5, y: origin.scrollAnchor))
+                }
+            }
             .onPreferenceChange(TilePositions.self) { frames in
+                if let motion {
+                    motion.observe(frames, titles: { i in
+                        tiles.indices.contains(i) && tiles[i].letter == "⌑" ? tiles[i].title : nil
+                    }, viewport: viewport.frame(in: .named(motion.space)))
+                }
                 let next = GridPosition.current(frames, height: viewport.size.height, count: tiles.count)
                 if next != first { first = next }
             }

@@ -2,6 +2,19 @@ import Foundation
 import CoreGraphics
 
 enum PlaybackPolicy {
+    static func dismissSwipe(start: CGFloat, width: CGFloat, dx: CGFloat, dy: CGFloat) -> Bool {
+        width > 0 && start >= width / 2 && dy >= 82 && dy > abs(dx) * 1.65
+    }
+
+    static func backSwipe(start: CGFloat, width: CGFloat, dx: CGFloat, dy: CGFloat) -> Bool {
+        width > 0 && start < width - 36 && dx >= min(108, max(64, width * 0.18)) && dx > abs(dy) * 1.8
+    }
+
+    static func seekWindow(target: Double, duration: Double, skip: Bool, network: Bool) -> Double {
+        guard target > 0, target < duration else { return 0 }
+        return min(skip ? (network ? 0.35 : 0.2) : 0.10, target, duration - target)
+    }
+
     static func tapOffset(fraction: Double, interval: Int) -> Int {
         if fraction < 1.0 / 3.0 { return -interval }
         if fraction > 2.0 / 3.0 { return interval }

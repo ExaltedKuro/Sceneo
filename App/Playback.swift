@@ -257,7 +257,6 @@ struct FullPlayer: View {
     @State private var waiting = false
     @State private var waitingSince: Date?
     @EnvironmentObject var library: Library
-    @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) var phase
     @StateObject private var session = FullPlayback()
     @AppStorage("audioLanguage") private var language = ""
@@ -337,12 +336,12 @@ struct FullPlayer: View {
     var stream: NetworkStream? = nil
     let finished: () -> Void
     let useVLC: () -> Void
+    let close: () -> Void
     @StateObject private var pip = FloatingPlayer()
     @AppStorage("screenLock") private var screenLock = false
 
     @AppStorage("fillScreen") private var fill = true
     @AppStorage("landscapePlayback") private var landscape = true
-    @AppStorage("swipeVolume") private var swipeVolume = true
     @AppStorage("doubleTapSeek") private var doubleTap = true
     @AppStorage("hideDelay") private var hideDelay = 4
     @State private var visible = true
@@ -350,7 +349,6 @@ struct FullPlayer: View {
     @State private var elapsed = 0.0
     @State private var duration = 1.0
     @State private var scrubbing = false
-    @State private var volumeStart: Float?
     @State private var notice = ""
     @State private var interaction = Date()
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -385,6 +383,13 @@ struct FullPlayer: View {
                     else { toggle(); visible = true }
                 }
                 .onTapGesture { visible.toggle(); interaction = Date() }
+                .modifier(PlayerSwipes(width: proxy.size.width, level: { session.muted ? 0 : session.level },
+                    change: { value in
+                        if session.muted { session.toggleMute() }
+                        session.setLevel(value)
+                        notice = "Volume \(Int(value * 100))%"
+                        interaction = Date()
+                    }, close: close))
         }
     }
 
@@ -466,7 +471,7 @@ struct FullPlayer: View {
     private var chrome: some View {
         VStack(spacing: 0) {
             HStack {
-                Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).frame(width: 44, height: 44)
+                PlayerClose(close: close)
                 Text(movie.title).font(.system(.headline, design: .rounded)).lineLimit(1)
                 Spacer()
                 Menu {
@@ -530,7 +535,7 @@ struct FullPlayer: View {
                     if url.isFileURL { ShareLink(item: url) { Label("Open in another player", systemImage: "square.and.arrow.up") } }
                     Button("Play with VLC") { session.close(); useVLC() }
                     Button("Retry") { attempt += 1 }
-                    Button("Close") { dismiss() }
+                    Button("Close", action: close)
                 }
             } else {
                 if !locked {
@@ -555,7 +560,7 @@ struct FullPlayer: View {
                     }.padding()
                 } else if visible || !session.ready || voiceOver { chrome }
                 if !notice.isEmpty {
-                    Text(notice).bold().padding(12).background(.ultraThinMaterial, in: Capsule())
+                    Text(notice).allowsHitTesting(false).bold().padding(12).background(.ultraThinMaterial, in: Capsule())
                         .offset(y: -62).allowsHitTesting(false)
                 }
             }
@@ -563,15 +568,6 @@ struct FullPlayer: View {
         .background(PlayerOrientation(enabled: landscape))
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-        .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { value in
-            let delta = value.translation
-            guard !locked, swipeVolume, !scrubbing, abs(delta.height) > abs(delta.width) else { return }
-            if volumeStart == nil { volumeStart = session.muted ? 0 : session.level }
-            if session.muted { session.toggleMute() }
-            session.setLevel((volumeStart ?? 0) - Float(delta.height / 240))
-            notice = "Volume \(Int(session.level * 100))%"
-            interaction = Date()
-        }.onEnded { _ in volumeStart = nil })
         .onChange(of: session.seekFailed) { _, failed in
             if failed { notice = "Couldn’t jump to that time"; interaction = Date() }
         }

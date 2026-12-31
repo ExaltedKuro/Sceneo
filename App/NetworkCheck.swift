@@ -151,8 +151,9 @@ import AVFoundation
                             errors.append(stage); continue
                         }
                         stage = "SMB bulk and persistent artwork"
-                        let batch = scanner.hits.map(\.entry)
-                        guard await Stills.shared.prepare(batch, using: server) == 2,
+                        scanner.scan(store, artwork: true)
+                        for _ in 0..<240 where scanner.running { try await Task.sleep(for: .milliseconds(100)) }
+                        guard scanner.showPreviewResult,
                               await Stills().savedImage(hit.entry, root: server.root) != nil else {
                             errors.append(stage); continue
                         }

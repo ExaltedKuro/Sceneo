@@ -36,6 +36,7 @@ struct NetworkBrowser: View {
     @State private var allowHTTP = false
     @State private var encrypted = true
     @State private var connection: NetworkConnection?
+    @StateObject private var motion = FolderMotion()
     @State private var folders = [URL]()
     @State private var entries = [NetworkEntry]()
     @State private var active: StreamSelection?
@@ -108,6 +109,7 @@ struct NetworkBrowser: View {
     private func gallery(_ server: NetworkConnection) -> some View {
         let visible = search.isEmpty ? entries : (entries + nested).filter { $0.name.localizedStandardContains(search) }
         return VStack(spacing: 0) {
+            PreviewBatchButton(extraServer: share == nil ? server : nil)
             if showingSearch {
                 HStack {
                     TextField("Search this folder and subfolders", text: $search).autocorrectionDisabled()
@@ -118,7 +120,7 @@ struct NetworkBrowser: View {
             if visible.isEmpty {
                 ContentUnavailableView(search.isEmpty ? "Empty folder" : "No matches", systemImage: "folder")
             } else {
-                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }) { entry in
+                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }, motion: motion) { entry in
                     let playable = Self.isVideo(entry.url)
                     Button {
                         if entry.folder { browse(server, entry.url) }
@@ -160,6 +162,12 @@ struct NetworkBrowser: View {
                 if let connection { gallery(connection) } else { setup }
             }
             .id(folders.last)
+            .folderStage(motion, enabled: operation == nil && active == nil && connection != nil) {
+                if let connection, folders.count > 1 {
+                    browse(connection, folders[folders.count - 2], up: true)
+                } else if let close { cancel(); close() }
+                else { cancel(); dismiss() }
+            }
             .task(id: active == nil && autoArtwork ? entries : []) {
                 guard autoArtwork, let connection, active == nil else { return }
                 try? await Task.sleep(for: .milliseconds(500))
@@ -345,9 +353,11 @@ struct NetworkBrowser: View {
             try Task.checkCancellation()
             entries = items
             if url != folders.last {
-                search = ""
-                if up { folders.removeLast() }
-                else {
+                if up {
+                    search = motion.leave(folders.removeLast().absoluteString)
+                } else {
+                    motion.enter(url.absoluteString, title: url.lastPathComponent, filter: search)
+                    search = ""
                     var path = [server.root]
                     for component in url.pathComponents.dropFirst(server.root.pathComponents.count) {
                         if let parent = path.last { path.append(parent.appendingPathComponent(component, isDirectory: true)) }

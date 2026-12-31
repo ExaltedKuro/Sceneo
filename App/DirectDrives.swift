@@ -257,12 +257,15 @@ private final class MegaBytes: NSObject, MEGATransferDelegate, @unchecked Sendab
 
 struct DirectDriveView: View {
     let provider: CloudProvider
+    @EnvironmentObject private var index: MediaIndex
+    @State private var sessionID = UUID()
     @State private var drive: (any AccountDrive)?
     @State private var key = ""
     @State private var email = ""
     @State private var password = ""
     @State private var pin = ""
     @State private var entries = [DriveEntry]()
+    @StateObject private var motion = FolderMotion()
     @State private var path = [DriveEntry]()
     @State private var error = ""
     @State private var busy = false
@@ -273,10 +276,15 @@ struct DirectDriveView: View {
 
     var body: some View {
         Group {
-            if busy { ProgressView("Connecting to \(provider.rawValue)…") }
+            if busy && entries.isEmpty && path.isEmpty { ProgressView("Connecting to \(provider.rawValue)…") }
             else if drive == nil { login }
-            else { browser }
+            else {
+                browser.disabled(busy)
+                    .overlay { if busy { ProgressView().padding().background(.regularMaterial, in: Circle()) } }
+                    .folderStage(motion, enabled: !busy && !path.isEmpty) { load(Array(path.dropLast())) }
+            }
         }
+        .navigationBarBackButtonHidden(!path.isEmpty)
         .navigationTitle(path.last?.name ?? provider.rawValue)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -323,19 +331,23 @@ struct DirectDriveView: View {
     private var browser: some View {
         let rows = entries.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
         return VStack {
+            PreviewBatchButton(drive: drive, session: sessionID)
             TextField("Find in this folder", text: $query).textFieldStyle(.roundedBorder).padding(.horizontal)
             if rows.isEmpty { ContentUnavailableView("No items", systemImage: "folder") }
             else {
-                TitleGrid(rows, title: { $0.name }, folder: { $0.folder }) { entry in
+                TitleGrid(rows, title: { $0.name }, folder: { $0.folder }, motion: motion) { entry in
                     let playable = entry.bytes > 0 && NetworkBrowser.isVideo(entry.url)
                     Button {
                         if entry.folder { load(path + [entry]) }
                         else { video = entry }
                     } label: {
-                        GalleryTile(title: entry.name, icon: entry.folder ? "folder" : (playable ? "play.rectangle.fill" : "doc"),
-                                    url: entry.url)
+                        if playable {
+                            GalleryTile(title: entry.name, icon: nil, url: entry.poster(sessionID).artwork, poster: true)
+                        } else {
+                            GalleryTile(title: entry.name, icon: entry.folder ? "folder" : "doc", url: entry.url)
+                        }
                     }.disabled(!entry.folder && !playable)
-                }
+                }.id(path.last?.id)
             }
         }.background { NightBackdrop() }
     }
@@ -356,9 +368,14 @@ struct DirectDriveView: View {
                 }
                 let rows = try await service.list(next.last?.id)
                 try Task.checkCancellation()
+                if let previous = path.last, next.count < path.count {
+                    query = motion.leave(previous.id)
+                } else if let folder = next.last, next.count > path.count {
+                    motion.enter(folder.id, title: folder.name, filter: query)
+                    query = ""
+                }
                 entries = rows
                 path = next
-                query = ""
             } catch {
                 guard !Task.isCancelled else { return }
                 if !signedIn { service.signOut(); drive = nil }
@@ -369,6 +386,8 @@ struct DirectDriveView: View {
 
     private func close() {
         work?.cancel()
+        index.closeDrive(sessionID)
+        sessionID = UUID()
         drive?.signOut()
         drive = nil
         entries = []

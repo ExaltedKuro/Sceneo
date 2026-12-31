@@ -66,10 +66,49 @@ struct PlayQueue {
     }
 }
 
+struct PlayerClose: View {
+    let close: () -> Void
+    var body: some View {
+        Button(action: close) {
+            Image(systemName: "xmark").font(.headline.bold()).foregroundStyle(.white)
+                .frame(width: 40, height: 40).background(.black.opacity(0.58), in: Circle())
+                .overlay { Circle().stroke(Cinema.silver.opacity(0.36)) }
+                .frame(width: 54, height: 52).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("Close video")
+    }
+}
+
+// Attach to the empty video surface, behind the timeline, buttons and menus.
+struct PlayerSwipes: ViewModifier {
+    let width: CGFloat
+    let level: () -> Float
+    let change: (Float) -> Void
+    let close: () -> Void
+    @AppStorage("swipeVolume") private var volume = true
+    @AppStorage("swipeDismiss") private var exit = true
+    @GestureState private var initial: Float?
+
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(DragGesture(minimumDistance: 14)
+            .updating($initial) { _, value, _ in if value == nil { value = level() } }
+            .onChanged { event in
+                let delta = event.translation
+                guard volume, event.startLocation.x < width / 2, abs(delta.height) > abs(delta.width) * 1.3 else { return }
+                change(min(1, max(0, (initial ?? level()) - Float(delta.height / 240))))
+            }.onEnded { event in
+                if exit && PlaybackPolicy.dismissSwipe(start: event.startLocation.x, width: width,
+                    dx: event.translation.width, dy: event.translation.height) { close() }
+            })
+    }
+}
+
 struct Screening: View {
     @State var item: PlayItem
     let queue: PlayQueue?
-    init(item: PlayItem, queue: PlayQueue?) {
+    @Binding var presented: Bool
+    private func close() { advancing = false; presented = false }
+    init(item: PlayItem, queue: PlayQueue?, presented: Binding<Bool>) {
+        self._presented = presented
         self._item = State(initialValue: item)
         self.queue = queue
     }
@@ -86,10 +125,10 @@ struct Screening: View {
         }
         ZStack {
             if compatibility {
-                CompatibilityPlayer(item: item, finished: finished) { compatibility = false }
+                CompatibilityPlayer(item: item, finished: finished, close: close) { compatibility = false }
             } else {
                 FullPlayer(movie: item.movie, url: item.url, stream: item.stream, finished: finished,
-                           useVLC: { compatibility = true }).environmentObject(item.library)
+                           useVLC: { compatibility = true }, close: close).environmentObject(item.library)
             }
             if advancing {
                 VStack {
@@ -171,8 +210,10 @@ private struct VideoCanvas: UIViewRepresentable {
 private struct CompatibilityPlayer: View {
     let item: PlayItem
     let finished: () -> Void
+    let close: () -> Void
     let native: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    @State private var volumeNotice = ""
+    @State private var seekUntil = Date.distantPast
     @Environment(\.scenePhase) private var phase
     @State private var player = VLCMediaPlayer()
     @State private var visible = true
@@ -192,16 +233,28 @@ private struct CompatibilityPlayer: View {
 
     private func seek(_ value: Double) {
         guard duration > 0, player.isSeekable else { return }
-        player.position = min(1, max(0, value / duration))
+        time = min(duration, max(0, value))
+        seekUntil = Date().addingTimeInterval(0.5)
+        player.position = time / duration
     }
 
     var body: some View {
         ZStack {
-            VideoCanvas(player: player).ignoresSafeArea().onTapGesture { visible.toggle() }
+            VideoCanvas(player: player).ignoresSafeArea().allowsHitTesting(false)
+            if visible || failed || ended { Color.black.opacity(0.38).ignoresSafeArea().allowsHitTesting(false) }
+            GeometryReader { proxy in
+                Color.clear.contentShape(Rectangle()).onTapGesture { visible.toggle() }
+                    .modifier(PlayerSwipes(width: proxy.size.width, level: { Float(player.audio.volume) / 100 },
+                        change: { value in
+                            player.audio.isMuted = false
+                            player.audio.volume = Int32(value * 100)
+                            volumeNotice = "Volume \(Int(value * 100))%"
+                        }, close: close))
+            }.ignoresSafeArea()
             if visible || failed || ended {
                 VStack {
                     HStack {
-                        Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
+                        PlayerClose(close: close)
                         Text(item.movie.title).lineLimit(1)
                         Spacer()
                         Button("Use iOS player", action: native)
@@ -227,8 +280,14 @@ private struct CompatibilityPlayer: View {
                         }
                         Text(VideoTiming.label(duration))
                     }.font(.caption.monospacedDigit())
-                }.padding().background(.black.opacity(0.38)).foregroundStyle(.white)
-                    .onTapGesture { visible = false }
+                }.padding().foregroundStyle(.white)
+            }
+            if !volumeNotice.isEmpty {
+                Text(volumeNotice).padding(12).background(.thinMaterial, in: Capsule()).allowsHitTesting(false)
+                    .task(id: volumeNotice) {
+                        try? await Task.sleep(for: .milliseconds(800))
+                        if !Task.isCancelled { volumeNotice = "" }
+                    }
             }
         }
         .background(PlayerOrientation(enabled: landscape))
@@ -268,7 +327,7 @@ private struct CompatibilityPlayer: View {
                     item.library.recordPlayback(item.movie.id, stream: item.stream)
                     seek(PlaybackPolicy.resume(item.movie.position, duration: duration))
                 }
-                if !dragging { time = max(0, Double(player.time.intValue) / 1000) }
+                if !dragging && Date() >= seekUntil { time = max(0, Double(player.time.intValue) / 1000) }
                 tick += 1
                 if tick % 60 == 0 { checkpoint() }
                 if !started && tick > 120 { failed = true; player.stop(); return }

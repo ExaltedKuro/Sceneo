@@ -82,11 +82,13 @@ import Foundation
         guard (try? invalid.url(in: access.root)) == nil else { return false }
         let first = try await IndexDisk.shared.commit(indexed + indexed, id: saved.id)
         let again = try await IndexDisk.shared.commit(MediaIndex.cloudRows(saved), id: saved.id)
-        guard first.count == 2, first == again,
-              await Stills.shared.frame(item.url, cloud: row) != nil,
-              await Stills().frame(row.artwork, poster: true) != nil else { return false }
+        guard first.count == 2, first == again else { return false }
         let restored = MediaIndex()
         await restored.configure(SharedFolders(), links: [saved], automatic: false)
+        restored.scan(SharedFolders(), artwork: true)
+        for _ in 0..<200 where restored.running { try await Task.sleep(for: .milliseconds(60)) }
+        guard restored.showPreviewResult, await Stills().savedPoster(row),
+              await Stills().frame(row.artwork, poster: true) != nil else { return false }
         let combined = restored.videos([], shares: [], links: [saved])
         guard combined.count == 1, combined.first?.path?.id == row.id else { return false }
         let key = try access.prepare(item.url)

@@ -124,6 +124,19 @@ final class CloudAccess {
         }
     }
 
+    // Never request materialization for an online-only Files placeholder during a library scan.
+    func resident(_ file: URL) -> Bool {
+        guard contains(file),
+              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey,
+                  .fileSizeKey, .fileAllocatedSizeKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, size > 0 else { return false }
+        if values.isUbiquitousItem == true {
+            return values.ubiquitousItemDownloadingStatus == .current || values.ubiquitousItemDownloadingStatus == .downloaded
+        }
+        return (values.fileAllocatedSize ?? 0) >= size
+    }
+
     func prepare(_ file: URL) throws -> String {
         try read(file, metadata: false) { url in
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
@@ -359,10 +372,13 @@ private struct ProviderSetup: View {
 
 struct CloudBrowser: View {
     let selection: CloudSelection
+    @EnvironmentObject private var mediaIndex: MediaIndex
+    @State private var sessionID = UUID()
     @EnvironmentObject private var cloud: CloudStore
     @Environment(\.dismiss) private var dismiss
     @State private var access: CloudAccess?
     @State private var link: CloudLink?
+    @StateObject private var motion = FolderMotion()
     @State private var stack = [URL]()
     @State private var entries = [NetworkEntry]()
     @State private var video: Video?
@@ -389,7 +405,7 @@ struct CloudBrowser: View {
                     } description: { Text(failure) } actions: {
                         Button("Try again") { run { try await connect() } }.buttonStyle(CinemaButton())
                     }
-                } else if loading {
+                } else if loading && stack.isEmpty {
                     ProgressView("Opening in Files…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if selection.folder {
@@ -406,6 +422,12 @@ struct CloudBrowser: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { NightBackdrop() }
+            .disabled(loading)
+            .overlay { if loading && !stack.isEmpty { ProgressView().padding().background(.regularMaterial, in: Circle()) } }
+            .folderStage(motion, enabled: !loading && video == nil && document == nil) {
+                if stack.count > 1 { browse(Array(stack.dropLast())) }
+                else { dismiss() }
+            }
             .navigationTitle(stack.last?.lastPathComponent ?? selection.provider.rawValue)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -423,7 +445,12 @@ struct CloudBrowser: View {
                 }
             }
             .task { if access == nil && operation == nil { run { try await connect() } } }
-            .onDisappear { if video == nil && document == nil { operation?.cancel() } }
+            .onDisappear {
+                if video == nil && document == nil {
+                    operation?.cancel()
+                    if link == nil { mediaIndex.closeDrive(sessionID) }
+                }
+            }
             .quickLookPreview($document)
             .fullScreenCover(item: $video) { item in
                 NavigationStack {
@@ -437,19 +464,25 @@ struct CloudBrowser: View {
     private var grid: some View {
         let visible = search.isEmpty ? entries : entries.filter { $0.name.localizedStandardContains(search) }
         return VStack {
+            PreviewBatchButton(session: link == nil ? sessionID : nil, temporaryFiles: link == nil ? access : nil)
             TextField("Filter this folder", text: $search).textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled().padding(.horizontal)
             if visible.isEmpty {
                 ContentUnavailableView(entries.isEmpty ? "Empty folder" : "No matches", systemImage: "folder")
             } else {
-                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }) { entry in
+                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }, motion: motion) { entry in
                     Button {
                         if entry.folder { browse(stack + [entry.url]) }
                         else if let access { run { try await open(entry.url, using: access, saved: link) } }
                     } label: {
-                        GalleryTile(title: entry.name, icon: entry.folder ? "folder" :
-                            (NetworkBrowser.isVideo(entry.url) ? "play.rectangle.fill" : "doc"),
-                                    url: entry.url)
+                        if !entry.folder, NetworkBrowser.isVideo(entry.url), let access {
+                            let parts = Array(entry.url.standardizedFileURL.pathComponents.dropFirst(access.root.standardizedFileURL.pathComponents.count))
+                            let row = IndexedPath(source: link?.id ?? sessionID, parts: parts, folder: false, revision: entry.revision)
+                            GalleryTile(title: entry.name, icon: nil, url: row.artwork, poster: true)
+                        } else {
+                            GalleryTile(title: entry.name, icon: entry.folder ? "folder" :
+                                (NetworkBrowser.isVideo(entry.url) ? "play.rectangle.fill" : "doc"), url: entry.url)
+                        }
                     }
                 }.id(stack.last)
             }
@@ -515,9 +548,14 @@ struct CloudBrowser: View {
         guard let directory = path.last else { return }
         let result = try await Task.detached(priority: .userInitiated) { try access.list(directory) }.value
         try Task.checkCancellation()
+        if let previous = stack.last, path.count < stack.count {
+            search = motion.leave(previous.absoluteString)
+        } else if !stack.isEmpty && path.count > stack.count {
+            motion.enter(directory.absoluteString, title: directory.lastPathComponent, filter: search)
+            search = ""
+        }
         stack = path
         entries = result
-        search = ""
     }
 
     private func open(_ url: URL, using access: CloudAccess, saved: CloudLink?) async throws {
