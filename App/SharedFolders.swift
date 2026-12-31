@@ -5,6 +5,7 @@ struct SharedFolder: Codable, Identifiable, Hashable {
     let id: UUID
     let root: URL
     let label: String
+    var hidden: Bool? = nil
     let encrypted: Bool
     let needsLogin: Bool
     let remembered: Bool
@@ -64,7 +65,7 @@ enum ShareError: LocalizedError {
 }
 
 @MainActor final class SharedFolders: ObservableObject {
-    @Published private(set) var items = [SharedFolder]()
+    @Published private(set) var allLocations = [SharedFolder]()
     @Published var error: String?
     private let index = SharedFolder.base.appending(path: "folders.json")
     private var readable = true
@@ -77,7 +78,7 @@ enum ShareError: LocalizedError {
             values.isExcludedFromBackup = true
             try folder.setResourceValues(values)
             if FileManager.default.fileExists(atPath: index.path) {
-                items = try JSONDecoder().decode([SharedFolder].self, from: Data(contentsOf: index))
+                allLocations = try JSONDecoder().decode([SharedFolder].self, from: Data(contentsOf: index))
             }
         } catch {
             readable = false
@@ -94,7 +95,7 @@ enum ShareError: LocalizedError {
         guard readable else { throw ShareError.save }
         do {
             try JSONEncoder().encode(next).write(to: index, options: [.atomic, .completeFileProtection])
-            items = next
+            allLocations = next
         } catch { throw ShareError.save }
     }
 
@@ -103,7 +104,8 @@ enum ShareError: LocalizedError {
               remember: Bool) throws -> SharedFolder {
         guard ["smb", "https"].contains(root.scheme?.lowercased() ?? ""), root.user == nil, root.password == nil,
               root.query == nil, root.fragment == nil else { throw NetworkProblem.address }
-        let old = items.first { $0.root == root }
+        let old = allLocations.first { $0.root == root }
+        guard old?.hidden != true else { throw NetworkProblem.permission }
         let id = old?.id ?? UUID()
         let saveLogin = remember && !user.isEmpty
         let share = SharedFolder(id: id, root: root, label: label.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -115,7 +117,7 @@ enum ShareError: LocalizedError {
             try ShareKeychain.remove(id)
         }
         do {
-            try write(items.filter { $0.id != id } + [share])
+            try write(allLocations.filter { $0.id != id } + [share])
         } catch {
             if old == nil && saveLogin { try? ShareKeychain.remove(id) }
             throw error
@@ -132,11 +134,21 @@ enum ShareError: LocalizedError {
                     try FileManager.default.removeItem(at: url)
                 }
             }
-            try write(items.filter { $0.id != share.id })
+            try write(allLocations.filter { $0.id != share.id })
             WatchHistory.shared.remove(share: share.id)
             Task { await Stills.shared.clear(root: share.root) }
         } catch { self.error = "Unable to remove this library. Close its player and retry." }
     }
+    var items: [SharedFolder] { allLocations.filter { $0.hidden != true } }
+
+    func setHidden(_ hidden: Bool, id: UUID) {
+        var next = allLocations
+        guard let i = next.firstIndex(where: { $0.id == id }) else { return }
+        next[i].hidden = hidden
+        do { try write(next) }
+        catch { self.error = "Unable to change visibility." }
+    }
+
 }
 
 extension ShareKeychain {

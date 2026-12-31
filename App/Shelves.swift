@@ -115,10 +115,15 @@ struct WatchShelf: View {
     @State private var cloudReplay: CloudSelection?
     @State private var glow = false
 
+    private var visibleHistory: [WatchedVideo] {
+        let ids = Set(shares.items.map(\.id) + cloud.links.map(\.id))
+        return history.items.filter { $0.shareID.map(ids.contains) ?? true }
+    }
+
     var body: some View {
         let videos = index.videos(library.movies, shares: shares.items, links: cloud.links)
         let recent = Array(videos.sorted { $0.added > $1.added }.prefix(16))
-        let last = history.items.first
+        let last = visibleHistory.first
         let watched = last.flatMap { video in videos.first { $0.matches(video) } }
         let lead = watched ?? recent.first
         let related = watched.map { suggestions(for: $0, videos: videos) } ?? []
@@ -127,8 +132,8 @@ struct WatchShelf: View {
                 if history.failure { Text("Unable to load or save watch history.").padding(.horizontal) }
                 if let lead {
                     feature(lead, progress: watched == nil ? nil : last, videos: videos)
-                } else if history.items.isEmpty { welcome }
-                if !history.items.isEmpty { carousel }
+                } else if visibleHistory.isEmpty { welcome }
+                if !visibleHistory.isEmpty { carousel }
                 if !recent.isEmpty { strip("Recently added", recent) }
                 let picks = saved.all(in: library)
                 if !picks.isEmpty { savedRow(picks) }
@@ -144,7 +149,7 @@ struct WatchShelf: View {
                         }.padding().background(Cinema.panel, in: RoundedRectangle(cornerRadius: 16))
                     }.padding(.horizontal, 20).tint(Cinema.lilac)
                 }
-                if videos.isEmpty && shares.items.isEmpty && cloud.links.isEmpty && history.items.isEmpty { sources }
+                if videos.isEmpty && shares.items.isEmpty && cloud.links.isEmpty && visibleHistory.isEmpty { sources }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 14)
         }
         .background { NightBackdrop() }
@@ -160,7 +165,7 @@ struct WatchShelf: View {
                 candidate.path?.parts.dropLast() == lead.path?.parts.dropLast()
             let sameCollection = lead.movie?.collection.isEmpty == false && candidate.movie?.collection == lead.movie?.collection
             let similar = candidate.title.lowercased().split { !$0.isLetter }.contains { words.contains($0) }
-            return (sameFolder || sameCollection || similar) && !self.history.items.contains(where: candidate.matches)
+            return (sameFolder || sameCollection || similar) && !self.visibleHistory.contains(where: candidate.matches)
         }.prefix(12))
     }
 
@@ -261,12 +266,12 @@ struct WatchShelf: View {
     }
 
     private var carousel: some View {
-        let number = (history.items.firstIndex { $0.id == focused } ?? 0) + 1
+        let number = (visibleHistory.firstIndex { $0.id == focused } ?? 0) + 1
         return VStack(spacing: 14) {
-            ShelfHeading(title: "Continue watching", detail: "\(number) / \(history.items.count)")
+            ShelfHeading(title: "Continue watching", detail: "\(number) / \(visibleHistory.count)")
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 12) {
-                    ForEach(history.items) { video in
+                    ForEach(visibleHistory) { video in
                         if let row = video.cloud, let link = cloud.links.first(where: { $0.id == row.source }) {
                             Button { cloudReplay = CloudSelection(link, target: row) } label: {
                                 card(video, image: row.artwork, source: link.provider.rawValue, progress: video.position ?? 0)
@@ -288,7 +293,7 @@ struct WatchShelf: View {
             .scrollTargetBehavior(.viewAligned)
             .scrollIndicators(.hidden)
             .scrollPosition(id: $focused)
-            .onChange(of: history.items.first?.id) { _, value in focused = value }
+            .onChange(of: visibleHistory.first?.id) { _, value in focused = value }
         }
     }
 

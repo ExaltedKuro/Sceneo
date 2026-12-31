@@ -29,6 +29,7 @@ struct CloudLink: Codable, Identifiable, Hashable {
     let title: String
     let folder: Bool
     let bookmark: Data
+    var hidden: Bool? = nil
     var database: URL { SharedFolder.base.appending(path: "cloud-" + id.uuidString + ".sqlite") }
 }
 
@@ -113,7 +114,7 @@ final class CloudAccess {
 }
 
 @MainActor final class CloudStore: ObservableObject {
-    @Published private(set) var links = [CloudLink]()
+    @Published private(set) var allLocations = [CloudLink]()
     @Published var error: String?
     private let index: URL
     private var readable = true
@@ -127,7 +128,7 @@ final class CloudAccess {
             values.isExcludedFromBackup = true
             try base.setResourceValues(values)
             if FileManager.default.fileExists(atPath: index.path) {
-                links = try JSONDecoder().decode([CloudLink].self, from: Data(contentsOf: index))
+                allLocations = try JSONDecoder().decode([CloudLink].self, from: Data(contentsOf: index))
             }
         } catch {
             readable = false
@@ -138,11 +139,11 @@ final class CloudAccess {
     private func write(_ next: [CloudLink]) throws {
         guard readable else { throw CocoaError(.fileReadNoPermission) }
         try JSONEncoder().encode(next).write(to: index, options: [.atomic, .completeFileProtection])
-        links = next
+        allLocations = next
     }
 
     func save(_ link: CloudLink) throws {
-        try write([link] + links.filter { $0.id != link.id })
+        try write([link] + allLocations.filter { $0.id != link.id })
     }
 
     func forget(_ link: CloudLink) {
@@ -151,11 +152,21 @@ final class CloudAccess {
                 let file = URL(fileURLWithPath: link.database.path + suffix)
                 if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
             }
-            try write(links.filter { $0.id != link.id })
+            try write(allLocations.filter { $0.id != link.id })
             WatchHistory.shared.remove(share: link.id)
             Task { await IndexDisk.shared.remove(link.id) }
         } catch { self.error = "Couldn’t remove this location. Close its player and try again." }
     }
+    var links: [CloudLink] { allLocations.filter { $0.hidden != true } }
+
+    func setHidden(_ hidden: Bool, id: UUID) {
+        var next = allLocations
+        guard let i = next.firstIndex(where: { $0.id == id }) else { return }
+        next[i].hidden = hidden
+        do { try write(next) }
+        catch { self.error = "Unable to change visibility." }
+    }
+
 }
 
 struct CloudSelection: Identifiable {

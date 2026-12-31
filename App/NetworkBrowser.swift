@@ -52,6 +52,8 @@ struct NetworkBrowser: View {
     }
 
     @AppStorage("autoArtwork") private var autoArtwork = true
+    @EnvironmentObject private var downloads: OfflineStore
+    @State private var downloadFolder = false
     @State private var showingSearch = false
     @State private var nested = [NetworkEntry]()
     @State private var searching = false
@@ -117,13 +119,13 @@ struct NetworkBrowser: View {
                 ContentUnavailableView(search.isEmpty ? "Empty folder" : "No matches", systemImage: "folder")
             } else {
                 TitleGrid(visible, title: { $0.name }, folder: { $0.folder }) { entry in
-                    let playable = kind != .smb || Self.isVideo(entry.url)
+                    let playable = Self.isVideo(entry.url)
                     Button {
                         if entry.folder { browse(server, entry.url) }
                         else { play(server, entry.url) }
                     } label: {
                         GalleryTile(title: entry.name, icon: entry.folder ? "folder" :
-                            (playable ? nil : (playable ? "play.rectangle" : "doc")),
+                            (playable ? nil : "doc"),
                             url: entry.url, connection: server, revision: entry.revision)
                     }.disabled(!entry.folder && !playable)
                 }.id(search)
@@ -151,6 +153,10 @@ struct NetworkBrowser: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let error { Text(error).foregroundStyle(.red).padding() }
+                if downloads.busy {
+                    ProgressView(downloads.title, value: downloads.fraction).padding(.horizontal)
+                    if downloads.cancellable { Button("Stop download") { downloads.cancel() } }
+                } else if !downloads.message.isEmpty { Text(downloads.message).font(.caption) }
                 if let connection { gallery(connection) } else { setup }
             }
             .id(folders.last)
@@ -202,6 +208,8 @@ struct NetworkBrowser: View {
                             if !showingSearch { search = "" }
                         }
                         Menu {
+                            Button("Save folder videos offline", systemImage: "arrow.down.circle") { downloadFolder = true }
+                                .disabled(downloads.busy || !entries.contains { !$0.folder && Self.isVideo($0.url) })
                             Button("Refresh", systemImage: "arrow.clockwise") { browse(connection, current) }
                             if let close { Button("Libraries") { cancel(); close() } }
                             else {
@@ -212,6 +220,11 @@ struct NetworkBrowser: View {
                     }
                 }
             }
+            .confirmationDialog("Save all \(entries.filter { !$0.folder && Self.isVideo($0.url) }.count) videos in this folder?", isPresented: $downloadFolder, titleVisibility: .visible) {
+                Button("Save local copies") {
+                    if let connection { downloads.saveFolder(entries, server: connection) }
+                }
+            } message: { Text("Includes the current folder only. Existing videos will be copied again. Keep Sceneo open and check available storage and data usage.") }
             .interactiveDismissDisabled(operation != nil)
             .fullScreenCover(item: $active) { selection in
                 NavigationStack {

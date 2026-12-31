@@ -88,7 +88,39 @@ private struct SnapshotCover: UIViewRepresentable {
     private let library: Library
     init(_ library: Library) { self.library = library }
 
+    var cancellable: Bool { job != nil }
     func cancel() { job?.cancel() }
+
+    func saveFolder(_ entries: [NetworkEntry], server: NetworkConnection) {
+        guard !busy else { return }
+        let files = entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }
+        guard !files.isEmpty else { return }
+        busy = true
+        message = ""
+        fraction = 0
+        job = Task {
+            defer { busy = false; job = nil }
+            var saved = 0
+            for (index, entry) in files.enumerated() {
+                guard !Task.isCancelled else { break }
+                title = "\(index + 1) of \(files.count) · \(entry.name)"
+                do {
+                    let stream = try await server.open(entry.url)
+                    defer { stream.cancel() }
+                    let file = try await Self.stage(stream) { part in
+                        self.fraction = (Double(index) + part) / Double(files.count)
+                    }
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    try Task.checkCancellation()
+                    try library.adopt(file, title: entry.name)
+                    saved += 1
+                } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
+                    break
+                } catch { continue }
+            }
+            message = (Task.isCancelled ? "Stopped. " : "") + "\(saved) of \(files.count) saved to On device."
+        }
+    }
 
     func copy(_ url: URL) async {
         guard !busy, !library.importing else { return }
@@ -124,9 +156,9 @@ private struct SnapshotCover: UIViewRepresentable {
     }
 
     nonisolated static func stage(_ stream: NetworkStream, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
-        let ext = stream.source.pathExtension
+        let ext = stream.source.pathExtension.lowercased()
         let url = URL.temporaryDirectory.appending(path: UUID().uuidString).appendingPathExtension(ext)
-        guard stream.length > 0, !ext.isEmpty, ext.count < 16,
+        guard stream.length > 0, !ext.isEmpty, ext.count < 16, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
               FileManager.default.createFile(atPath: url.path, contents: nil,
                  attributes: [.protectionKey: FileProtectionType.complete]) else { throw CocoaError(.fileWriteUnknown) }
         do {
@@ -158,13 +190,32 @@ struct OfflineAction: View {
             if downloads.busy {
                 Text(downloads.title).lineLimit(1)
                 ProgressView(value: downloads.fraction)
-                Button("Cancel download", role: .destructive) { downloads.cancel() }
+                if downloads.cancellable { Button("Cancel download", role: .destructive) { downloads.cancel() } }
             } else {
                 Button("Save offline · " + ByteCountFormatter.string(fromByteCount: stream.length, countStyle: .file),
                        systemImage: "arrow.down.circle") { downloads.start(stream) }
                 if downloads.title == stream.title { Text(downloads.message).font(.caption) }
             }
         }
+    }
+}
+
+private struct VisibilitySettings: View {
+    @EnvironmentObject private var shares: SharedFolders
+    @EnvironmentObject private var cloud: CloudStore
+    var body: some View {
+        Form {
+            Section {
+                ForEach(shares.allLocations) { item in
+                    Toggle(item.title, isOn: Binding(get: { item.hidden != true }, set: { shares.setHidden(!$0, id: item.id) }))
+                }
+                ForEach(cloud.allLocations) { item in
+                    Toggle(item.title, isOn: Binding(get: { item.hidden != true }, set: { cloud.setHidden(!$0, id: item.id) }))
+                }
+            } header: { Text("Visible locations") } footer: {
+                Text("Hidden sources stay saved and are excluded from browsing, search and automatic scans. Local copies remain visible. Use device unlock to restrict access to Sceneo.")
+            }
+        }.navigationTitle("Library visibility")
     }
 }
 
@@ -179,6 +230,7 @@ struct PrivacySettings: View {
             })).disabled(privacy.checking)
             if !privacy.message.isEmpty { Text(privacy.message).font(.caption) }
             Toggle("Private playback", isOn: $incognito)
+            NavigationLink("Library visibility") { VisibilitySettings() }
         } header: { Text("Privacy") } footer: {
             Text("Device lock hides Sceneo in the app switcher and locks it in the background. Private playback skips new history, progress and automatic watched marks. Existing records and thumbnails remain.")
         }
@@ -187,7 +239,7 @@ struct PrivacySettings: View {
                 Text(downloads.title)
                 if downloads.busy {
                     ProgressView(value: downloads.fraction)
-                    Button("Cancel download", role: .destructive) { downloads.cancel() }
+                    if downloads.cancellable { Button("Cancel download", role: .destructive) { downloads.cancel() } }
                 } else { Text(downloads.message) }
             }
         }
@@ -261,8 +313,8 @@ struct CloudCopy: View {
 
 // A transfer carries organization and progress only. UUIDs and paths differ across installations.
 struct Transfer: Codable, FileDocument {
-    struct Mark: Codable { let time: Double; let name: String }
-    struct Record: Codable {
+    struct Mark: Codable, Equatable { let time: Double; let name: String }
+    struct Record: Codable, Equatable {
         let key: String
         let position: Double
         let favorite: Bool
@@ -270,7 +322,7 @@ struct Transfer: Codable, FileDocument {
         let queued: Bool
         let collection: String
         let tags: String
-        let marks: [Mark]
+        var marks: [Mark]
     }
     static var readableContentTypes: [UTType] { [.json] }
     var version = 1
@@ -304,12 +356,15 @@ struct Transfer: Codable, FileDocument {
         let data = try input.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
         let doc = try JSONDecoder().decode(Transfer.self, from: data)
-        guard doc.version == 1, doc.records.count <= 100000,
-              doc.records.allSatisfy({ $0.position.isFinite && $0.position >= 0 && $0.position < 31536000 &&
-                $0.marks.allSatisfy { $0.time.isFinite && $0.time >= 0 && $0.time < 31536000 } }) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+        guard doc.valid else { throw CocoaError(.fileReadCorruptFile) }
         return doc
+    }
+
+    var valid: Bool {
+        version == 1 && records.count <= 100000 && records.allSatisfy { row in
+            row.position.isFinite && row.position >= 0 && row.position < 31536000 &&
+            row.marks.allSatisfy { $0.time.isFinite && $0.time >= 0 && $0.time < 31536000 }
+        }
     }
 
     @MainActor static func keys(_ library: Library) async throws -> [String: String] {
@@ -354,7 +409,156 @@ struct Transfer: Codable, FileDocument {
             }
         }
         library.movies = try db.list()
+        for movie in library.movies {
+            if let key = keys[movie.id], byKey[key] != nil, let duration = library.lastRuntime(movie.id) {
+                WatchHistory.shared.checkpoint(movie.id, share: nil, time: movie.position, duration: duration)
+            }
+        }
         return count
+    }
+}
+
+
+// Use a dedicated file in a user-selected folder. Only the app's own file is coordinated.
+struct SyncState: Codable {
+    var link: CloudLink
+    var baseline = [String: String]()
+    static var url: URL { SharedFolder.base.appending(path: "device-sync.json") }
+
+    static func load() -> SyncState? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    struct Envelope: Codable {
+        let format: String
+        let payload: Transfer
+    }
+
+    static func signature(_ record: Transfer.Record) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return Data(SHA256.hash(data: try encoder.encode(record)).prefix(32)).base64EncodedString()
+    }
+
+    static func merge(_ local: Transfer, _ remote: Transfer, since baseline: [String:String]) throws -> Transfer {
+        var next = Dictionary(remote.records.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        for item in local.records {
+            guard let other = next[item.key] else { next[item.key] = item; continue }
+            let changed = try baseline[item.key].map { try signature(item) != $0 } ?? false
+            var merged = changed ? item : other
+            var seen = Set(merged.marks.map { String($0.time) + "|" + $0.name })
+            for mark in (changed ? other : item).marks where seen.insert(String(mark.time) + "|" + mark.name).inserted {
+                merged.marks.append(mark)
+            }
+            merged.marks.sort { $0.time == $1.time ? $0.name < $1.name : $0.time < $1.time }
+            next[item.key] = merged
+        }
+        var result = Transfer()
+        result.records = next.values.sorted { $0.key < $1.key }
+        return result
+    }
+
+    func exchange(_ local: Transfer) throws -> (Transfer, CloudLink) {
+        let (grant, renewed) = try CloudAccess.restore(link)
+        defer { withExtendedLifetime(grant) {} }
+        let path = grant.root.appending(path: "Sceneo-sync-v1.json")
+        let coordinator = NSFileCoordinator()
+        var problem: NSError?
+        var result: Result<Transfer, Error>?
+        coordinator.coordinate(writingItemAt: path, options: [], error: &problem) { file in
+            result = Result {
+                let manager = FileManager.default
+                let format = "sceneo.sync.v1"
+                var remote = Transfer()
+                if manager.fileExists(atPath: file.path) {
+                    let info = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey])
+                    guard info.isSymbolicLink != true, let bytes = info.fileSize, bytes <= 16777216 else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    let envelope = try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file))
+                    guard envelope.format == format, envelope.payload.valid else { throw CocoaError(.fileReadCorruptFile) }
+                    remote = envelope.payload
+                }
+                let merged = try Self.merge(local, remote, since: baseline)
+                let data = try JSONEncoder().encode(Envelope(format: format, payload: merged))
+                guard merged.valid, data.count <= 16777216 else { throw CocoaError(.fileWriteOutOfSpace) }
+                try data.write(to: file, options: .atomic)
+                return merged
+            }
+        }
+        if let problem { throw problem }
+        guard let result else { throw CocoaError(.fileWriteUnknown) }
+        return (try result.get(), renewed ?? link)
+    }
+}
+
+struct SyncPanel: View {
+    @EnvironmentObject private var library: Library
+    @State private var sync = SyncState.load()
+    @State private var picker = false
+    @State private var busy = false
+    @State private var message = ""
+    @State private var confirm = false
+
+    var body: some View {
+        Section("Shared folder sync") {
+            Text("Choose the same private cloud folder on both devices. Sync Now exchanges progress, lists, tags and bookmarks for identical local files. Anyone with folder access can read or change this data.")
+            if let sync {
+                Text(sync.link.title).font(.headline)
+                Button("Sync now", systemImage: "arrow.triangle.2.circlepath") { confirm = true }
+                    .disabled(busy)
+                Button("Disconnect folder", role: .destructive) {
+                    do {
+                        if FileManager.default.fileExists(atPath: SyncState.url.path) {
+                            try FileManager.default.removeItem(at: SyncState.url)
+                        }
+                        self.sync = nil
+                        message = "The shared file remains in the folder."
+                    } catch { message = "Unable to disconnect" }
+                }.disabled(busy)
+            } else { Button("Choose sync folder") { picker = true } }
+            if busy { ProgressView("Comparing videos…") }
+            if !message.isEmpty { Text(message).font(.footnote) }
+        }
+        .fileImporter(isPresented: $picker, allowedContentTypes: [.folder]) { result in
+            do {
+                let access = try CloudAccess(result.get())
+                sync = SyncState(link: try access.link(provider: .other, folder: true))
+                message = ""
+            } catch { message = "Choose a folder that supports read and write access." }
+        }
+        .confirmationDialog("Sync with Sceneo-sync-v1.json?", isPresented: $confirm, titleVisibility: .visible) {
+            Button("Sync now") { run() }
+        } message: {
+            Text("First sync uses shared values for matching videos. Later, local changes take priority over conflicts. Bookmarks are combined. Sync one device at a time and let Files finish uploading.")
+        }
+    }
+
+    private func run() {
+        guard let sync, !busy else { return }
+        busy = true
+        message = ""
+        Task {
+            defer { busy = false }
+            do {
+                let keys = try await Transfer.keys(library)
+                let local = try Transfer.make(library, keys: keys)
+                let (merged, link) = try await Task.detached(priority: .utility) { try sync.exchange(local) }.value
+                let current = try Transfer.make(library, keys: keys)
+                guard current.records == local.records else {
+                    message = "Local edits detected during sync. Sync again before using another device."
+                    return
+                }
+                let count = try merged.apply(library, keys: keys)
+                let snapshot = try Transfer.make(library, keys: keys)
+                var next = SyncState(link: link)
+                for record in snapshot.records { next.baseline[record.key] = try SyncState.signature(record) }
+                try JSONEncoder().encode(next).write(to: SyncState.url, options: [.atomic, .completeFileProtection])
+                self.sync = next
+                message = "Synced \(count) local videos"
+            } catch { message = "Sync incomplete. Check folder access, storage and the shared file." }
+        }
     }
 }
 
@@ -379,6 +583,7 @@ struct DeviceTools: View {
                 }
                 if !vision.status.isEmpty { Text(vision.status) }
             }
+            SyncPanel()
             Section("Transfer between devices") {
                 Text("Export to a private Files location, then import on your other device. The JSON includes labels, bookmark names, favorites and progress for local copies. Videos and account details are excluded. Comparing files reads each video in full.")
                 Button("Export library data") { perform(nil) }.disabled(busy)

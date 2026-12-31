@@ -62,6 +62,11 @@ import Foundation
         try store.save(link)
         defer { store.forget(link) }
         guard let saved = CloudStore(index: index).links.first, saved == link else { return false }
+        store.setHidden(true, id: saved.id)
+        let hidden = CloudStore(index: index)
+        guard hidden.links.isEmpty, hidden.allLocations.count == 1 else { return false }
+        store.setHidden(false, id: saved.id)
+        guard store.links.count == 1 else { return false }
         let (access, _) = try CloudAccess.restore(saved)
         let entries = try access.list(access.root)
         guard entries.count == 2, entries.contains(where: { !$0.folder && $0.name == "Notes.txt" }),
@@ -303,6 +308,21 @@ import Foundation
             guard try received.apply(library, keys: keys) > 0,
                   try db.movie(id: saved.id)?.favorite == true,
                   try db.bookmarks(saved.id).count == originalMarks else { return }
+            stage = "two-device shared folder sync"
+            let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let syncLink = try CloudAccess(directory).link(provider: .other, folder: true)
+            let device = SyncState(link: syncLink)
+            let (firstWrite, _) = try await Task.detached { try device.exchange(snapshot) }.value
+            let (otherDevice, _) = try await Task.detached { try device.exchange(Transfer()) }.value
+            guard !firstWrite.records.isEmpty, firstWrite.records == otherDevice.records,
+                  let entry = otherDevice.records.first else { return }
+            var changed = otherDevice
+            changed.records[0].marks.append(Transfer.Mark(time: 2, name: "Synced"))
+            let baseline = [entry.key: try SyncState.signature(entry)]
+            let combined = try SyncState.merge(changed, otherDevice, since: baseline)
+            guard combined.records.first?.marks.contains(where: { $0.name == "Synced" }) == true else { return }
             await capture("Home")
             stage = "preview details"
             guard let duration = await PreviewMedia(copy, stream: nil).runtime(), abs(duration - 12) < 0.25 else { return }

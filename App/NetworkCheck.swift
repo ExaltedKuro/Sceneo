@@ -95,6 +95,15 @@ import AVFoundation
                         }
                         url = file.url
                     } else if kind != .direct {
+                        stage = "HTTPS WebDAV library restore"
+                        let web = try store.save(root: server.root, label: "Cloud", encrypted: true,
+                                                user: "viewer", password: password, remember: false)
+                        defer { store.remove(web) }
+                        guard web.kind == .dav, SharedFolders().items.contains(web) else { errors.append(stage); continue }
+                        store.setHidden(true, id: web.id)
+                        guard !SharedFolders().items.contains(where: { $0.id == web.id }) else { errors.append(stage); continue }
+                        store.setHidden(false, id: web.id)
+                        guard SharedFolders().items.contains(where: { $0.id == web.id }) else { errors.append(stage); continue }
                         stage = name + " list"
                         let rows = try await server.list(server.root)
                         guard rows.count == 1, let row = rows.first, !row.folder else {

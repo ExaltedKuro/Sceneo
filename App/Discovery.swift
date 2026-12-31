@@ -101,6 +101,8 @@ struct LibraryHit: Identifiable {
 
     func configure(_ shares: SharedFolders, links: [CloudLink], automatic: Bool) async {
         cancel()
+        cloudFailures = []
+        unavailable = []
         cloud = links
         let ids = Set(shares.items.map(\.id) + links.map(\.id))
         for id in rows.keys.filter({ !ids.contains($0) }) { remove(id) }
