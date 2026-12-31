@@ -255,6 +255,7 @@ struct Root: View {
     }
     @AppStorage("audioLanguage") private var audioLanguage = ""
     @AppStorage("subtitleLanguage") private var subtitleLanguage = ""
+    @AppStorage("autoplayNext") private var autoplay = false
     @AppStorage("skipSeconds") private var skipSeconds = 15
     @AppStorage("profile") private var profile = AnalysisProfile.automatic.rawValue
     @AppStorage("previewLength") private var length = 20
@@ -394,7 +395,7 @@ struct Root: View {
                 NetworkBrowser(saved: folder, target: video.remote, onFolder: selectFolder)
             }
         }
-        .fileImporter(isPresented: $picker, allowedContentTypes: [.movie]) { result in
+        .fileImporter(isPresented: $picker, allowedContentTypes: [.movie] + ["mkv","webm","avi","flv","ts","wmv"].compactMap { UTType(filenameExtension: $0) }) { result in
             switch result {
             case .success(let source): Task { await library.add(source) }
             case .failure: library.error = "Could not open the selected video."
@@ -429,6 +430,7 @@ struct Root: View {
                 case .settings:
                     Form {
                         Section("Playback") {
+                            Toggle("Automatically play next video", isOn: $autoplay)
                             Picker("Preferred audio", selection: $audioLanguage) {
                                 Text("Automatic").tag("")
                                 ForEach(["ar","zh","en","fr","de","hi","it","ja","ko","pt","es"], id: \.self) { code in
@@ -512,6 +514,7 @@ struct Details: View {
     var temporary = false
     var external: URL? = nil
     var sourceLabel: String? = nil
+    var queue: PlayQueue? = nil
     @State private var token = UUID()
     @State private var playing = false
     @Environment(\.dismiss) var dismiss
@@ -735,7 +738,10 @@ struct Details: View {
             }
             .onChange(of: phase) { _, value in if value != .active { preview.stop(token) } }
             .onDisappear { preview.stop(token) }
-            .fullScreenCover(isPresented: $playing) { FullPlayer(movie: movie, url: url, stream: stream) }
+            .fullScreenCover(isPresented: $playing) {
+                Screening(item: PlayItem(movie: movie, library: library, url: url, stream: stream),
+                          queue: queue ?? (external == nil && stream == nil ? PlayQueue.device(library) : nil))
+            }
         }
     }
 }

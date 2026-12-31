@@ -154,10 +154,14 @@ struct PreviewSurface: UIViewRepresentable {
     }
     let player: AVPlayer
     var fill = false
+    var floating: FloatingPlayer? = nil
     func makeUIView(context: Context) -> Surface { Surface() }
     func updateUIView(_ view: Surface, context: Context) {
         (view.layer as? AVPlayerLayer)?.videoGravity = fill ? .resizeAspectFill : .resizeAspect
-        if let layer = view.layer as? AVPlayerLayer, layer.player !== player { layer.player = player }
+        if let layer = view.layer as? AVPlayerLayer {
+            if layer.player !== player { layer.player = player }
+            floating?.attach(layer)
+        }
     }
 }
 
@@ -331,6 +335,10 @@ struct FullPlayer: View {
     let movie: Movie
     let url: URL
     var stream: NetworkStream? = nil
+    let finished: () -> Void
+    let useVLC: () -> Void
+    @StateObject private var pip = FloatingPlayer()
+    @AppStorage("screenLock") private var screenLock = false
 
     @AppStorage("fillScreen") private var fill = true
     @AppStorage("landscapePlayback") private var landscape = true
@@ -462,6 +470,10 @@ struct FullPlayer: View {
                 Text(movie.title).font(.system(.headline, design: .rounded)).lineLimit(1)
                 Spacer()
                 Menu {
+                    if AVPictureInPictureController.isPictureInPictureSupported() && !screenLock {
+                        Button(pip.active ? "Return to Sceneo" : "Picture in Picture", systemImage: "pip.enter") { pip.toggle() }
+                    }
+                    Button("Switch to VLC") { frames.stop(); pip.stop(); session.close(); useVLC() }
                     Button("Play from start") { Task { await session.seek(0) } }
                     Button("Lock controls", systemImage: "lock") { locked = true }
                     Button("Reset zoom") { zoom = 1; startZoom = 1; fill = false }
@@ -507,7 +519,7 @@ struct FullPlayer: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            PreviewSurface(player: session.player, fill: fill).scaleEffect(zoom)
+            PreviewSurface(player: session.player, fill: fill, floating: pip).scaleEffect(zoom)
                 .ignoresSafeArea().allowsHitTesting(false)
             CaptionOverlay(captions: session.captions)
                 .padding(.bottom, visible ? 76 : 0)
@@ -516,6 +528,7 @@ struct FullPlayer: View {
                     Label("Playback stopped", systemImage: "video.slash")
                 } description: { Text(failure) } actions: {
                     if url.isFileURL { ShareLink(item: url) { Label("Open in another player", systemImage: "square.and.arrow.up") } }
+                    Button("Play with VLC") { session.close(); useVLC() }
                     Button("Retry") { attempt += 1 }
                     Button("Close") { dismiss() }
                 }
@@ -643,7 +656,11 @@ struct FullPlayer: View {
             }
         }
         .onChange(of: phase) { _, value in if value != .active { session.checkpoint() } }
-        .onDisappear { frames.stop(); session.close() }
+        .alert("Picture in Picture is unavailable for this video.", isPresented: $pip.error) { Button("OK") {} }
+        .onChange(of: session.finished) { _, done in
+            if done && !session.repeatOne && !pip.active { finished() }
+        }
+        .onDisappear { pip.stop(); frames.stop(); session.close() }
     }
 
     private func skipButton(_ amount: Int) -> some View {

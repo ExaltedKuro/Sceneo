@@ -1,5 +1,6 @@
 #if SCENEO_SMOKE && targetEnvironment(simulator)
 import AVFoundation
+import VLCKit
 import UIKit
 import SwiftUI
 import ImageIO
@@ -104,6 +105,22 @@ import Foundation
             && fm.fileExists(atPath: clip.path) && fm.fileExists(atPath: notes.path)
     }
 
+    private static func checkCompatibility(_ url: URL) async throws -> Bool {
+        let player = VLCMediaPlayer()
+        let canvas = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        player.drawable = canvas
+        defer { player.stop(); player.drawable = nil }
+        guard let media = VLCMedia(url: url) else { return false }
+        player.media = media
+        player.play()
+        for _ in 0..<150 {
+            try await Task.sleep(for: .milliseconds(100))
+            if player.state == .error { return false }
+            if player.isPlaying && player.time.intValue > 300 { return true }
+        }
+        return false
+    }
+
     static func run(library: Library, preview: Preview) async {
         let report = URL.documentsDirectory.appending(path: "sceneo-result.txt")
         var stage = "fixture"
@@ -124,6 +141,17 @@ import Foundation
                 library.sampleCloud = false
                 try await Task.sleep(for: .milliseconds(500))
             }
+            stage = "VLC decoder"
+            guard try await checkCompatibility(Bundle.main.url(forResource: "compatibility", withExtension: "mkv") ?? cloudFixture) else { return }
+            stage = "cloud byte reader and queue order"
+            let driveFile = DriveEntry(id: "sample", name: "Part 2.mp4", folder: false, bytes: 128)
+            let later = DriveEntry(id: "later", name: "Part 10.mp4", folder: false, bytes: 128)
+            let queue = PlayQueue([later.url, driveFile.url]) { _ in throw NetworkProblem.connection }
+            let provider = NetworkStream(url: driveFile.url, length: driveFile.bytes, revision: nil) { range in Data(range.map { UInt8($0) }) }
+            guard queue.following(driveFile.url) == later.url, queue.following(later.url) == nil,
+                  try await provider.previewStream().read(3..<6) == Data([3,4,5]),
+                  (try? GoogleDrive.scheme("invalid")) == nil,
+                  try GoogleDrive.scheme("123-test.apps.googleusercontent.com") == "com.googleusercontent.apps.123-test" else { return }
             stage = "watch history"
             let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: file) }

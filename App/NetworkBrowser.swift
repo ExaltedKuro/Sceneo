@@ -228,7 +228,8 @@ struct NetworkBrowser: View {
             .interactiveDismissDisabled(operation != nil)
             .fullScreenCover(item: $active) { selection in
                 NavigationStack {
-                    Details(id: selection.id, stream: selection.stream, temporary: share == nil)
+                    Details(id: selection.id, stream: selection.stream, temporary: share == nil,
+                            queue: nextQueue(selection.stream.source))
                         .toolbar { Button("Done") { active = nil } }
                 }.environmentObject(selection.library)
             }
@@ -240,7 +241,7 @@ struct NetworkBrowser: View {
     nonisolated static func isVideo(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return UTType(filenameExtension: ext)?.conforms(to: .movie) == true ||
-            ["mp4", "mov", "m4v", "mkv", "avi", "webm", "mpg", "mpeg", "ts", "m2ts", "3gp"].contains(ext)
+            ["mp4", "mov", "m4v", "mkv", "flv", "wmv", "avi", "webm", "mpg", "mpeg", "ts", "m2ts", "3gp"].contains(ext)
     }
 
     private var placeholder: String {
@@ -355,6 +356,19 @@ struct NetworkBrowser: View {
                 }
                 if let share { onFolder(share, folders) }
             }
+        }
+    }
+
+    private func nextQueue(_ source: URL) -> PlayQueue? {
+        guard let connection, kind != .direct else { return nil }
+        let files = (entries + nested).filter {
+            !$0.folder && Self.isVideo($0.url) && $0.url.deletingLastPathComponent() == source.deletingLastPathComponent()
+        }
+        return PlayQueue(files.map(\.url)) { url in
+            let stream = try await connection.open(url)
+            let library = share.map { Library(share: $0) } ?? Library(memory: true)
+            let movie = try library.networkMovie(id: stream.mediaID, title: stream.title)
+            return PlayItem(movie: movie, library: library, url: stream.playbackURL, stream: stream)
         }
     }
 

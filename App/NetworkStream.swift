@@ -5,7 +5,7 @@ import AMSMB2
 
 // Append URLSession's data chunks directly. Reject an ignored range before
 // downloading its body, and bound chunked responses even without Content-Length.
-private final class OriginOnly: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class OriginOnly: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private final class Transfer {
         let limit: Int
         let result: CheckedContinuation<(Data, HTTPURLResponse), Error>
@@ -224,7 +224,9 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     let length: Int64
     let playbackURL: URL
     let title: String
-    private let connection: NetworkConnection
+    private let connection: NetworkConnection?
+    typealias ReadBytes = @MainActor (Range<Int64>) async throws -> Data
+    private let cloudRead: ReadBytes?
     let source: URL
     private let revision: String?
     private var jobs = [ObjectIdentifier: Task<Void, Never>]()
@@ -255,7 +257,8 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
         start + min(end - start, Self.block - start % Self.block)
     }
 
-    fileprivate init(connection: NetworkConnection, url: URL, length: Int64, revision: String?) {
+    init(connection: NetworkConnection? = nil, url: URL, length: Int64, revision: String?, read: ReadBytes? = nil) {
+        self.cloudRead = read
         self.connection = connection
         self.source = url
         self.length = length
@@ -266,11 +269,11 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
         playbackURL = URL(string: "sceneo-media://stream/\(UUID().uuidString).\(suffix)")!
     }
 
-    var root: URL { connection.root }
+    var root: URL { connection?.root ?? source.deletingLastPathComponent() }
     var mediaID: String { source.absoluteString + "|" + String(length) + "|" + (revision ?? "") }
 
     func previewStream() -> NetworkStream {
-        NetworkStream(connection: connection, url: source, length: length, revision: revision)
+        NetworkStream(connection: connection, url: source, length: length, revision: revision, read: cloudRead)
     }
 
     func asset() -> AVURLAsset {
@@ -317,7 +320,15 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
         for attempt in 0...2 {
             try Task.checkCancellation()
             do {
-                let (data, size, _) = try await connection.fetch(source, range: range, revision: revision)
+                let data: Data
+                let size: Int64
+                if let cloudRead {
+                    data = try await cloudRead(range)
+                    guard data.count == range.count else { throw NetworkProblem.changed }
+                    size = length
+                } else if let connection {
+                    (data, size, _) = try await connection.fetch(source, range: range, revision: revision)
+                } else { throw NetworkProblem.connection }
                 try Task.checkCancellation()
                 guard size == 0 || size == length else { throw NetworkProblem.changed }
                 if recent.count == blockLimit { recent.removeFirst() }

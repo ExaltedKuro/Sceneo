@@ -282,6 +282,13 @@ private struct ProviderSetup: View {
 
     var body: some View {
         List {
+            if provider == .google || provider == .mega {
+                Section {
+                    NavigationLink { DirectDriveView(provider: provider) } label: {
+                        Label("Sign in to " + provider.rawValue, systemImage: "person.crop.circle")
+                    }
+                } header: { Text("Direct connection") } footer: { Text("Requires an app registration. You can also connect through Files below.") }
+            }
             if let store = provider.store {
                 Section("Sign in with your provider") {
                     Link(destination: store) {
@@ -389,7 +396,7 @@ struct CloudBrowser: View {
             .quickLookPreview($document)
             .fullScreenCover(item: $video) { item in
                 NavigationStack {
-                    Details(id: item.id, temporary: true, external: item.url, sourceLabel: selection.provider.rawValue)
+                    Details(id: item.id, temporary: true, external: item.url, sourceLabel: selection.provider.rawValue, queue: nextQueue)
                         .toolbar { Button("Done") { video = nil } }
                 }.environmentObject(item.library)
             }
@@ -486,6 +493,21 @@ struct CloudBrowser: View {
         let key = try await Task.detached(priority: .userInitiated) { try access.prepare(url) }.value
         try Task.checkCancellation()
         try present(url, key: key, saved: saved)
+    }
+
+    private var nextQueue: PlayQueue? {
+        guard let access, selection.folder else { return nil }
+        return PlayQueue(entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }.map(\.url)) { url in
+            let key = try await Task.detached { try access.prepare(url) }.value
+            let library = Library(memory: link == nil, cloud: link)
+            let movie = try library.networkMovie(id: key, title: url.lastPathComponent)
+            if let link {
+                let parts = Array(url.standardizedFileURL.pathComponents.dropFirst(access.root.standardizedFileURL.pathComponents.count))
+                library.cloudItem = IndexedPath(source: link.id, parts: parts, folder: false,
+                    revision: entries.first(where: { $0.url == url })?.revision ?? "")
+            }
+            return PlayItem(movie: movie, library: library, url: url)
+        }
     }
 
     private func present(_ url: URL, key: String, saved: CloudLink?) throws {
