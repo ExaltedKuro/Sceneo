@@ -1,0 +1,227 @@
+import AVFoundation
+import Combine
+import Foundation
+
+@MainActor final class FullPlayback: ObservableObject {
+    let player = AVPlayer()
+    @Published private(set) var ready = false
+    @Published private(set) var failure: String?
+    @Published private(set) var tracks: [String] = []
+    @Published private(set) var selected: Int?
+    @Published private(set) var speed: Float = 1
+    @Published private(set) var muted = false
+    @Published private(set) var level: Float = 1
+    @Published private(set) var finished = false
+    @Published var repeatOne = false
+
+    private var group: AVMediaSelectionGroup?
+    private var options: [AVMediaSelectionOption] = []
+    private var movieID: String?
+    private weak var library: Library?
+    private var observers = Set<AnyCancellable>()
+    private var resumeAfterInterruption = false
+    private var activeSession = false
+    private static weak var current: FullPlayback?
+
+    func open(_ movie: Movie, url: URL, library: Library, language: String) async {
+        if let other = Self.current, other !== self {
+            other.close()
+            other.failure = "Playback moved to another window."
+        }
+        close()
+        Self.current = self
+        self.library = library
+        movieID = movie.id
+        failure = nil
+        finished = false
+        let asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        player.replaceCurrentItem(with: item)
+        observe(item)
+        do {
+            guard try await asset.load(.isPlayable) else {
+                if player.currentItem === item { fail("This format cannot be played by the native player.") }
+                return
+            }
+            let duration = try await asset.load(.duration)
+            let audio = try? await asset.loadMediaSelectionGroup(for: .audible)
+            guard !Task.isCancelled, player.currentItem === item, failure == nil else { return }
+            if let audio {
+                group = audio
+                options = audio.options.filter { $0.isPlayable }
+                tracks = options.map { $0.displayName }
+                let tags = options.map { $0.extendedLanguageTag ?? $0.locale?.identifier ?? "" }
+                if let index = PlaybackPolicy.match(language, in: tags) {
+                    choose(index)
+                } else {
+                    syncSelection()
+                }
+            }
+            let start = PlaybackPolicy.resume(movie.position, duration: duration.seconds)
+            if start > 0 {
+                let ok = await player.seek(to: CMTime(seconds: start, preferredTimescale: 600),
+                                           toleranceBefore: .zero, toleranceAfter: .zero)
+                guard player.currentItem === item else { return }
+                if !ok { fail("Could not resume this video."); return }
+            }
+            guard !Task.isCancelled, player.currentItem === item, failure == nil else { return }
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback)
+            try session.setActive(true)
+            activeSession = true
+            ready = true
+            player.play()
+        } catch {
+            if !Task.isCancelled, player.currentItem === item {
+                fail("Playback could not start. Check the file and audio output, then retry.")
+            }
+        }
+    }
+
+    private func syncSelection() {
+        guard let group, let item = player.currentItem else { return }
+        let choice = item.currentMediaSelection.selectedMediaOption(in: group)
+        selected = options.firstIndex { $0 == choice }
+    }
+
+    func choose(_ index: Int) {
+        guard let group, options.indices.contains(index), let item = player.currentItem else { return }
+        item.select(options[index], in: group)
+        syncSelection()
+    }
+
+    func setSpeed(_ value: Float) {
+        guard value.isFinite, (0.5...2).contains(value) else { return }
+        speed = value
+        player.defaultRate = value
+        if player.rate > 0 { player.rate = value }
+    }
+
+    func toggleMute() {
+        muted.toggle()
+        player.isMuted = muted
+    }
+
+    func setLevel(_ value: Float) {
+        guard value.isFinite else { return }
+        level = min(1, max(0, value))
+        player.volume = level
+    }
+
+    @discardableResult
+    func seek(_ seconds: Double) async -> Bool {
+        guard ready, let item = player.currentItem,
+              let target = PlaybackPolicy.target(seconds, duration: item.duration.seconds) else { return false }
+        let ok = await player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                                   toleranceBefore: .zero, toleranceAfter: .zero)
+        guard ok, player.currentItem === item else { return false }
+        finished = target >= item.duration.seconds
+        return true
+    }
+
+    func replay() async {
+        if await seek(0) { player.play() }
+    }
+
+    func checkpoint() {
+        guard ready, let id = movieID, let item = player.currentItem else { return }
+        let time = player.currentTime().seconds
+        guard time.isFinite, time >= 0, item.duration.seconds.isFinite else { return }
+        library?.save(time >= item.duration.seconds - 0.1 ? 0 : time, id)
+    }
+
+    private func observe(_ item: AVPlayerItem) {
+        let center = NotificationCenter.default
+        func listen(_ name: Notification.Name, object: AnyObject? = nil,
+                    _ action: @escaping (FullPlayback, Notification) -> Void) {
+            center.publisher(for: name, object: object).receive(on: DispatchQueue.main)
+                .sink { [weak self, weak item] note in
+                    guard let self, let item, self.player.currentItem === item else { return }
+                    action(self, note)
+                }.store(in: &observers)
+        }
+        listen(.AVPlayerItemDidPlayToEndTime, object: item) { model, _ in
+            guard let id = model.movieID else { return }
+            model.finished = true
+            model.library?.update { try $0.watched(true, id: id) }
+            if model.repeatOne {
+                Task { @MainActor [weak model] in
+                    guard let model, model.player.currentItem === item else { return }
+                    await model.replay()
+                }
+            }
+        }
+        listen(.AVPlayerItemFailedToPlayToEndTime, object: item) { model, _ in
+            model.fail("Playback stopped before the video ended.")
+        }
+        listen(AVPlayerItem.mediaSelectionDidChangeNotification, object: item) { model, _ in
+            model.syncSelection()
+        }
+        listen(AVAudioSession.routeChangeNotification) { model, note in
+            if let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+               reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                model.pauseForDisconnect()
+            }
+        }
+        listen(AVAudioSession.interruptionNotification) { model, note in
+            guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
+            if type == .began {
+                model.resumeAfterInterruption = model.player.rate > 0
+                model.player.pause()
+                model.checkpoint()
+            } else if type == .ended {
+                let flags = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let resume = AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume)
+                defer { model.resumeAfterInterruption = false }
+                guard model.ready, model.resumeAfterInterruption, resume else { return }
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    model.player.play()
+                } catch { model.fail("Audio output is unavailable.") }
+            }
+        }
+        item.publisher(for: \.status).receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] status in
+                guard let self, let item, self.player.currentItem === item, status == .failed else { return }
+                self.fail("This file could not be decoded.")
+            }.store(in: &observers)
+        player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                if status == .playing { self?.finished = false }
+                if status == .paused { self?.checkpoint() }
+            }.store(in: &observers)
+    }
+
+    func pauseForDisconnect() {
+        resumeAfterInterruption = false
+        player.pause()
+        checkpoint()
+    }
+
+    private func fail(_ message: String) {
+        checkpoint()
+        ready = false
+        player.pause()
+        failure = message
+    }
+
+    func close() {
+        observers.removeAll()
+        checkpoint()
+        ready = false
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        options = []
+        tracks = []
+        selected = nil
+        group = nil
+        movieID = nil
+        resumeAfterInterruption = false
+        if activeSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            activeSession = false
+        }
+        if Self.current === self { Self.current = nil }
+    }
+}

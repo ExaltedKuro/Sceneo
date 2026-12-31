@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Test core and build for simulator
         run: sh Scripts/verify-mac.sh
-      - name: Check iPhone import, playback and removal
+      - name: Check iPhone video, audio, resume and removal
         run: bash Scripts/smoke-ios.sh iPhone
-      - name: Check iPad import, playback and removal
+      - name: Check iPad video, audio, resume and removal
         run: bash Scripts/smoke-ios.sh iPad

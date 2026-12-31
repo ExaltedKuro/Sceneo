@@ -142,6 +142,8 @@ struct Root: View {
     @Environment(\.horizontalSizeClass) var width
     @State private var selection: SectionID? = .home
     @State private var picker = false
+    @AppStorage("audioLanguage") private var audioLanguage = ""
+    @AppStorage("skipSeconds") private var skipSeconds = 10
     @AppStorage("profile") private var profile = AnalysisProfile.automatic.rawValue
     @AppStorage("previewLength") private var length = 20
     @State private var query = ""
@@ -217,6 +219,17 @@ struct Root: View {
                 switch section {
                 case .settings:
                     Form {
+                        Section("Playback") {
+                            Picker("Preferred audio", selection: $audioLanguage) {
+                                Text("Automatic").tag("")
+                                ForEach(["ar","zh","en","fr","de","hi","it","ja","ko","pt","es"], id: \.self) { code in
+                                    Text(Locale.current.localizedString(forLanguageCode: code) ?? code).tag(code)
+                                }
+                            }
+                            Picker("Skip interval", selection: $skipSeconds) {
+                                ForEach([5,10,15,30,60], id: \.self) { Text("\($0) seconds").tag($0) }
+                            }
+                        }
                         Toggle("Automatic muted previews", isOn: $automatic)
                         Picker("Preview length", selection: $length) {
                             ForEach([10, 20, 30, 60], id: \.self) { Text("\($0) seconds").tag($0) }

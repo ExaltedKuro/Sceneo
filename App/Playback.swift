@@ -137,14 +137,15 @@ struct FullPlayer: View {
     @EnvironmentObject var library: Library
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) var phase
-    @State private var player = AVPlayer()
-    @State private var ready = false
-    @State private var failed = false
+    @StateObject private var session = FullPlayback()
+    @AppStorage("audioLanguage") private var language = ""
+    @AppStorage("skipSeconds") private var skip = 10
+    @State private var attempt = 0
+    @State private var audioOptions = false
     @State private var marks = [Bookmark]()
     @State private var naming = false
     @State private var label = ""
     @State private var seconds = 0.0
-    @State private var speed: Float = 1
     @State private var markError = false
 
     private func refreshMarks() {
@@ -153,28 +154,33 @@ struct FullPlayer: View {
     }
 
     private var controls: some View {
-        HStack {
+        HStack(spacing: 15) {
             Menu {
                 ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { value in
                     Button("\(value.formatted())×") {
-                        speed = value
-                        player.defaultRate = value
-                        if player.rate != 0 { player.rate = value }
+                        session.setSpeed(value)
                     }
                 }
-            } label: { Text("\(speed.formatted())×") }.accessibilityLabel("Playback speed")
+            } label: { Text("\(session.speed.formatted())×") }.accessibilityLabel("Playback speed")
+            Spacer()
+            Button { audioOptions = true } label: {
+                Label("Audio options", systemImage: session.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            }.labelStyle(.iconOnly)
+            Button { session.repeatOne.toggle() } label: {
+                Image(systemName: session.repeatOne ? "repeat.1.circle.fill" : "repeat.1")
+            }.accessibilityLabel("Repeat video").accessibilityValue(session.repeatOne ? "On" : "Off")
             Spacer()
             Button {
-                let time = player.currentTime().seconds
+                let time = session.player.currentTime().seconds
                 guard time.isFinite && time >= 0 else { return }
                 seconds = time
                 label = ""
                 naming = true
-            } label: { Label("Bookmark", systemImage: "bookmark") }
+            } label: { Label("Bookmark", systemImage: "bookmark").labelStyle(.iconOnly) }
             Menu {
                 ForEach(marks) { mark in
                     Menu(mark.title + " · " + Duration.seconds(mark.seconds).formatted(.time(pattern: .hourMinuteSecond))) {
-                        Button("Jump here") { player.seek(to: CMTime(seconds: mark.seconds, preferredTimescale: 600)) }
+                        Button("Jump here") { Task { await session.seek(mark.seconds) } }
                         Button("Remove", role: .destructive) {
                             do {
                                 try library.catalog?.removeBookmark(mark.id, movie: movie.id)
@@ -186,7 +192,7 @@ struct FullPlayer: View {
             } label: { Label("Bookmarks", systemImage: "list.bullet") }
                 .labelStyle(.iconOnly).disabled(marks.isEmpty)
         }
-        .disabled(!ready || failed).padding()
+        .disabled(!session.ready).padding()
         .alert("New bookmark", isPresented: $naming) {
             TextField("Scene title", text: $label)
             Button("Save") {
@@ -209,48 +215,82 @@ struct FullPlayer: View {
                 Spacer()
                 Button("Done") { dismiss() }
             }.padding()
-            if failed { ContentUnavailableView("Cannot play this file", systemImage: "video.slash") }
-            else { VideoPlayer(player: player) }
-            controls
+            if let failure = session.failure {
+                ContentUnavailableView {
+                    Label("Playback stopped", systemImage: "video.slash")
+                } description: {
+                    Text(failure)
+                } actions: {
+                    Button("Retry") { attempt += 1 }
+                }
+            } else {
+                VideoPlayer(player: session.player)
+                    .overlay { if !session.ready { ProgressView("Opening video…") } }
+                HStack(spacing: 36) {
+                    skipButton(-skip)
+                    if session.finished {
+                        Button("Replay") { Task { await session.replay() } }
+                    } else {
+                        Button("From start") { Task { await session.seek(0) } }
+                    }
+                    skipButton(skip)
+                }.disabled(!session.ready)
+                controls
+            }
         }
         .preferredColorScheme(.dark)
-        .task {
-            refreshMarks()
-            let item = AVPlayerItem(url: url)
-            player.replaceCurrentItem(with: item)
-            do {
-                guard try await item.asset.load(.isPlayable) else { failed = true; return }
-                if movie.position > 0 {
-                    guard await player.seek(to: CMTime(seconds: movie.position, preferredTimescale: 600)) else { return }
+        .sheet(isPresented: $audioOptions) {
+            NavigationStack {
+                Form {
+                    Section("Player volume") {
+                        Toggle("Mute", isOn: Binding(get: { session.muted }, set: {
+                            if $0 != session.muted { session.toggleMute() }
+                        }))
+                        Slider(value: Binding(get: { session.level }, set: session.setLevel), in: 0...1)
+                            .accessibilityLabel("Player volume")
+                            .disabled(session.muted)
+                    }
+                    Section("Audio track") {
+                        if session.tracks.isEmpty {
+                            Text("No selectable audio tracks").foregroundStyle(.secondary)
+                        }
+                        ForEach(session.tracks.indices, id: \.self) { index in
+                            Button { session.choose(index) } label: {
+                                HStack {
+                                    Text(session.tracks[index])
+                                    Spacer()
+                                    if session.selected == index { Image(systemName: "checkmark") }
+                                }
+                            }.accessibilityAddTraits(session.selected == index ? .isSelected : [])
+                        }
+                    }
                 }
-                guard !Task.isCancelled else { return }
-                ready = true
-                player.play()
-            } catch { failed = true }
+                .navigationTitle("Audio")
+                .toolbar { Button("Done") { audioOptions = false } }
+            }.presentationDetents([.medium, .large])
         }
-        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) {
-            if let item = $0.object as? AVPlayerItem, item === player.currentItem { failed = true }
+        .task(id: attempt) {
+            refreshMarks()
+            let latest = library.movies.first { $0.id == movie.id } ?? movie
+            await session.open(latest, url: url, library: library, language: language)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) {
-            if let item = $0.object as? AVPlayerItem, item === player.currentItem {
-                library.update { try $0.watched(true, id: movie.id) }
-            }
-        }
-        .task(id: ready) {
-            guard ready else { return }
+        .task(id: session.ready) {
+            guard session.ready else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                if player.rate > 0 { checkpoint() }
+                if session.player.rate > 0 { session.checkpoint() }
             }
         }
-        .onChange(of: phase) { _, value in if value != .active { checkpoint() } }
-        .onDisappear { player.pause(); checkpoint(); player.replaceCurrentItem(with: nil) }
+        .onChange(of: phase) { _, value in if value != .active { session.checkpoint() } }
+        .onDisappear { session.close() }
     }
 
-    private func checkpoint() {
-        let time = player.currentTime().seconds
-        guard ready, time.isFinite, let duration = player.currentItem?.duration.seconds,
-              duration.isFinite else { return }
-        library.save(time >= duration - 0.1 ? 0 : time, movie.id)
+    private func skipButton(_ amount: Int) -> some View {
+        Button {
+            let target = session.player.currentTime().seconds + Double(amount)
+            Task { await session.seek(target) }
+        } label: {
+            Label("\(abs(amount))s", systemImage: amount < 0 ? "gobackward" : "goforward")
+        }.accessibilityLabel("\(amount < 0 ? "Back" : "Forward") \(abs(amount)) seconds")
     }
 }

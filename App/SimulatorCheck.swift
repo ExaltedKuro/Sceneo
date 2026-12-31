@@ -53,10 +53,132 @@ import Foundation
                   try db.pendingRemovals().isEmpty, try db.bookmarks(movie.id).isEmpty,
                   try Data(contentsOf: source) == original,
                   Set(library.movies.map(\.id)) == before else { return }
+            stage = "full player fixture"
+            guard let video = Bundle.main.url(forResource: "playback", withExtension: "mp4") else { return }
+            await library.add(video)
+            guard let imported = library.movies.first(where: { !before.contains($0.id) }) else { return }
+            let copy = library.url(imported)
+            stage = "decode two AAC tracks"
+            let asset = AVURLAsset(url: copy)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            guard audioTracks.count == 2 else { return }
+            for track in audioTracks {
+                guard try hasSignal(asset, track) else { return }
+            }
+            let full = FullPlayback()
+            defer { full.close() }
+            stage = "full playback startup"
+            await full.open(imported, url: copy, library: library, language: "es")
+            guard full.ready, let item = full.player.currentItem else {
+                stage += " / " + (full.failure ?? "no player item")
+                return
+            }
+            stage = "decoded video frame and advancing playback clock"
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+            item.add(output)
+            var decoded = false
+            for _ in 0..<100 {
+                try await Task.sleep(for: .milliseconds(100))
+                let time = full.player.currentTime()
+                if time.seconds > 0.25, output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) != nil {
+                    decoded = true
+                    break
+                }
+            }
+            item.remove(output)
+            guard decoded else { return }
+            stage = "preferred audio (\(full.tracks.count) options)"
+            guard full.tracks.count == 2,
+                  let actualGroup = try await item.asset.loadMediaSelectionGroup(for: .audible) else { return }
+            func selectedTag() -> String {
+                let selected = item.currentMediaSelection.selectedMediaOption(in: actualGroup)
+                return selected?.extendedLanguageTag ?? selected?.locale?.identifier ?? ""
+            }
+            stage += " / " + selectedTag()
+            guard selectedTag().hasPrefix("es"), let initial = full.selected else { return }
+            stage = "switch to English track"
+            full.choose(1 - initial)
+            for _ in 0..<40 {
+                if selectedTag().hasPrefix("en") { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard selectedTag().hasPrefix("en") else { return }
+            stage = "player gain, mute and rate"
+            full.setLevel(0.25)
+            full.toggleMute()
+            guard full.player.isMuted, abs(full.player.volume - 0.25) < 0.01 else { return }
+            full.toggleMute()
+            full.setSpeed(1.5)
+            guard !full.player.isMuted, full.player.defaultRate == 1.5 else { return }
+            stage = "disconnect pause and seek"
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification,
+                object: AVAudioSession.sharedInstance(), userInfo: [
+                    AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
+                ])
+            try await Task.sleep(for: .milliseconds(250))
+            guard full.player.rate == 0, await full.seek(4) else { return }
+            full.close()
+            stage = "durable checkpoint"
+            guard let saved = try db.list().first(where: { $0.id == imported.id }),
+                  abs(saved.position - 4) < 0.15 else { return }
+            stage = "resume at checkpoint"
+            await full.open(saved, url: copy, library: library, language: "en")
+            guard full.ready, abs(full.player.currentTime().seconds - 4) < 0.5 else { return }
+            stage = "natural completion and watched state"
+            guard await full.seek(10.5) else { return }
+            full.player.play()
+            for _ in 0..<100 {
+                if full.finished { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard full.finished, let watched = try db.list().first(where: { $0.id == imported.id }),
+                  watched.watched, watched.position == 0 else { return }
+            stage = "replay from beginning"
+            await full.replay()
+            try await Task.sleep(for: .milliseconds(500))
+            guard full.player.currentTime().seconds < 3, full.player.rate > 0 else { return }
+            stage = "repeat one"
+            full.repeatOne = true
+            guard await full.seek(11) else { return }
+            full.player.play()
+            for _ in 0..<80 {
+                try await Task.sleep(for: .milliseconds(100))
+                if full.player.currentTime().seconds < 3 && full.player.rate > 0 { break }
+            }
+            guard full.player.currentTime().seconds < 3, full.player.rate > 0 else { return }
+            full.close()
+            library.remove(imported)
+            guard library.error == nil, Set(library.movies.map(\.id)) == before else { return }
             stage = "PASS"
         } catch {
             stage += " / " + String(describing: error)
         }
+    }
+
+    private static func hasSignal(_ asset: AVAsset, _ track: AVAssetTrack) throws -> Bool {
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false
+        ])
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        defer { reader.cancelReading() }
+        for _ in 0..<20 {
+            guard let sample = output.copyNextSampleBuffer(),
+                  let block = CMSampleBufferGetDataBuffer(sample) else { break }
+            let bytes = CMBlockBufferGetDataLength(block)
+            guard bytes >= 2, bytes.isMultiple(of: 2) else { continue }
+            var pcm = [Int16](repeating: 0, count: bytes / 2)
+            let status = pcm.withUnsafeMutableBytes {
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes, destination: $0.baseAddress!)
+            }
+            if status == 0, pcm.contains(where: { abs(Int($0)) > 40 }) { return true }
+        }
+        return false
     }
 }
 #endif

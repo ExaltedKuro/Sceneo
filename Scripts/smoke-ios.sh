@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 app=".build/ios/Build/Products/Debug-iphonesimulator/Sceneo.app"
 test -d "$app"
 bundle=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist")
-cp TestMedia/contrast.mp4 "$app/contrast.mp4"
+cp TestMedia/contrast.mp4 TestMedia/playback.mp4 "$app/"
 families=(iPhone iPad)
 if [[ $# -gt 0 ]]; then families=("$@"); fi
 for family in "${families[@]}"; do
@@ -27,7 +27,7 @@ sys.exit("Missing simulator: " + sys.argv[1])' "$family")
   sleep 6
   data=$(xcrun simctl get_app_container "$device" "$bundle" data)
   report="$data/Documents/sceneo-result.txt"
-  for ((i=0;i<90;i++)); do
+  for ((i=0;i<140;i++)); do
     kill -0 "$pid"
     if [[ -f "$report" && "$report" -nt "$app/contrast.mp4" ]]; then break; fi
     sleep 1

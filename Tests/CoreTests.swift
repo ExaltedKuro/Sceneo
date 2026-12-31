@@ -2,6 +2,26 @@ import XCTest
 @testable import SceneoCore
 
 final class CoreTests: XCTestCase {
+    func testPlaybackBounds() {
+        XCTAssertEqual(PlaybackPolicy.resume(7.5, duration: 10), 7.5)
+        for value in [Double.nan, .infinity, -1, 10, 100] {
+            XCTAssertEqual(PlaybackPolicy.resume(value, duration: 10), 0)
+        }
+        XCTAssertEqual(PlaybackPolicy.target(-10, duration: 10), 0)
+        XCTAssertEqual(PlaybackPolicy.target(12, duration: 10), 10)
+        XCTAssertNil(PlaybackPolicy.target(.nan, duration: 10))
+        XCTAssertNil(PlaybackPolicy.target(3, duration: .infinity))
+    }
+
+    func testPreferredAudio() {
+        let tags = ["en-GB", "es-MX", "en-US", ""]
+        XCTAssertEqual(PlaybackPolicy.match("EN_us", in: tags), 2)
+        XCTAssertEqual(PlaybackPolicy.match("es", in: tags), 1)
+        XCTAssertEqual(PlaybackPolicy.match("en-AU", in: tags), 0)
+        XCTAssertNil(PlaybackPolicy.match("", in: tags))
+        XCTAssertNil(PlaybackPolicy.match("fr", in: tags))
+    }
+
     func testOrganization() throws {
         let db = try Catalog(path: ":memory:")
         try db.add(id: "a", title: "Movie")
