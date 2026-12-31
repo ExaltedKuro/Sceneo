@@ -19,8 +19,10 @@ test "$(plutil -extract CFBundleIdentifier raw "$plist")" = local.sceneo.develop
 test "$(plutil -extract CFBundleVersion raw "$plist")" = "$GITHUB_RUN_NUMBER"
 for binary in Sceneo "$framework"; do
   test -x "$app/$binary"
-  xcrun lipo -verify_arch arm64 "$app/$binary"
-  xcrun vtool -show-build "$app/$binary" | grep -Eq 'platform +IOS$'
+  echo "Verifying $binary"
+  xcrun lipo "$app/$binary" -verify_arch arm64
+  xcrun vtool -show-build "$app/$binary" | tee "$output/platform.txt"
+  grep -Ei 'platform[[:space:]]+IOS[[:space:]]*$' "$output/platform.txt"
 done
 otool -L "$app/Sceneo" | grep -F '@rpath/AMSMB2.framework/AMSMB2'
 if find "$app" \( -name '*.mobileprovision' -o -name '*.p12' -o -name '*.mp4' -o -name '*.p8' -o -name '*.key' -o -name '*.debug.dylib' \) | grep .; then
