@@ -207,15 +207,27 @@ final class Catalog {
     func list() throws -> [Movie] {
         var movies = [Movie]()
         try query("SELECT id,title,position,favorite,watched,queued,collection,tags FROM movies JOIN organization ON movie=id ORDER BY movies.rowid DESC") { row in
-            movies.append(Movie(id: String(cString: sqlite3_column_text(row, 0)),
+            movies.append(decodeMovie(row))
+        }
+        return movies
+    }
+
+    func movie(id: String) throws -> Movie? {
+        var result: Movie?
+        try query("SELECT id,title,position,favorite,watched,queued,collection,tags FROM movies JOIN organization ON movie=id WHERE id=?", [id]) { row in
+            result = decodeMovie(row)
+        }
+        return result
+    }
+
+    private func decodeMovie(_ row: OpaquePointer) -> Movie {
+        Movie(id: String(cString: sqlite3_column_text(row, 0)),
                                 title: String(cString: sqlite3_column_text(row, 1)),
                                 position: sqlite3_column_double(row, 2),
                                 favorite: sqlite3_column_int(row, 3) != 0,
                                 watched: sqlite3_column_int(row, 4) != 0,
                                 queued: sqlite3_column_int(row, 5) != 0,
                                 collection: String(cString: sqlite3_column_text(row, 6)),
-                                tags: String(cString: sqlite3_column_text(row, 7))))
-        }
-        return movies
+                                tags: String(cString: sqlite3_column_text(row, 7)))
     }
 }

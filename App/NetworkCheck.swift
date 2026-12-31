@@ -42,7 +42,27 @@ import AVFoundation
                         password: auth ? password : "", allowHTTP: true)
                     try await server.connect()
                     var url = server.root
-                    if kind != .direct {
+                    var saved: SharedFolder?
+                    let store = SharedFolders()
+                    defer { if let saved { store.remove(saved) } }
+                    if kind == .smb {
+                        stage = "SMB library listing"
+                        let rows = try await server.list(server.root)
+                        guard let folder = rows.first, folder.folder, folder.name == "Season 1",
+                              rows.contains(where: { $0.name == "notes.txt" }),
+                              rows.contains(where: { $0.name == "movie.mp4" }) else { errors.append(stage); continue }
+                        let share = try store.save(root: server.root, label: "Test", encrypted: true,
+                                                   user: "viewer", password: password, remember: false)
+                        saved = share
+                        let restored = SharedFolders()
+                        guard restored.items.contains(share), !share.remembered,
+                              !FileManager.default.fileExists(atPath: share.database.path) else { errors.append(stage); continue }
+                        stage = "SMB subfolder"
+                        guard let file = try await server.list(folder.url).first, file.name == "movie.mp4" else {
+                            errors.append(stage); continue
+                        }
+                        url = file.url
+                    } else if kind != .direct {
                         stage = name + " list"
                         let rows = try await server.list(server.root)
                         guard rows.count == 1, let row = rows.first, !row.folder else {
@@ -59,8 +79,24 @@ import AVFoundation
                           try await stream.read((stream.length - 32)..<stream.length) == reference.suffix(32)
                     else { errors.append(stage); continue }
                     stage = name + " playback"
-                    let memory = Library(memory: true)
-                    let movie = try memory.networkMovie(id: UUID().uuidString, title: stream.title)
+                    let memory = Library(memory: saved == nil, share: saved)
+                    let movie = try memory.networkMovie(id: stream.mediaID, title: stream.title)
+                    if saved != nil {
+                        stage = "SMB muted preview"
+                        let preview = Preview()
+                        defer { preview.stop() }
+                        preview.start(stream.playbackURL, token: UUID(), title: stream.title,
+                                      catalog: memory.catalog, stream: stream)
+                        for _ in 0..<100 {
+                            if (preview.player?.currentTime().seconds ?? 0) > 0.15 { break }
+                            try await Task.sleep(for: .milliseconds(100))
+                        }
+                        guard preview.player?.isMuted == true, (preview.player?.currentTime().seconds ?? 0) > 0.15,
+                              try memory.catalog?.movie(id: movie.id)?.position == 0 else {
+                            errors.append(stage + " " + preview.message); continue
+                        }
+                        stage = "SMB playback"
+                    }
                     let player = FullPlayback()
                     defer { player.close() }
                     await player.open(movie, url: stream.playbackURL, library: memory, language: "en", stream: stream)
@@ -92,6 +128,12 @@ import AVFoundation
                     guard let checkpoint = memory.movies.first?.position, checkpoint >= 6 else {
                         errors.append(name + " network progress")
                         continue
+                    }
+                    if let saved {
+                        stage = "SMB resume after reopening"
+                        let reopened = try await server.open(url)
+                        let record = try Library(share: saved).networkMovie(id: reopened.mediaID, title: reopened.title)
+                        guard record.position >= 6 else { errors.append(stage); continue }
                     }
                     verified.append(name)
                 } catch {

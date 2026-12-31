@@ -16,6 +16,9 @@ printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\n
   -out "$fixtures/server.crt" -days 1 -sha256 -extfile "$fixtures/ext"
 mkdir "$fixtures/videos"
 cp TestMedia/playback.mp4 "$fixtures/videos/movie.mp4"
+mkdir "$fixtures/videos/Season 1"
+cp TestMedia/playback.mp4 "$fixtures/videos/Season 1/movie.mp4"
+touch "$fixtures/videos/notes.txt"
 node Scripts/network-fixture.mjs "$fixtures" &
 webpid=$!
 SMBSERVER_PASSWORD="$SCENEO_FIXTURE_PASSWORD" "$RUNNER_TEMP/sceneo-tools/smbserver" \

@@ -76,7 +76,10 @@ final class NetworkConnection {
                       type == .directory || type == .regular else { return nil }
                 let folder = type == .directory
                 return NetworkEntry(url: url.appendingPathComponent(name, isDirectory: folder), folder: folder)
-            }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            }.sorted {
+                if $0.folder != $1.folder { return $0.folder }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
         }
         guard kind == .dav else { throw NetworkProblem.listing }
         var request = URLRequest(url: url)
@@ -123,6 +126,7 @@ final class NetworkConnection {
             let info = try await smb.attributesOfItem(atPath: smbPath(url))
             guard let size = (info[.fileSizeKey] as? NSNumber)?.int64Value, size > 0 else { throw NetworkProblem.response }
             length = size
+            revision = (info[.contentModificationDateKey] as? Date).map { String($0.timeIntervalSince1970) }
         } else {
             let (_, size, etag) = try await fetch(url, range: 0..<1, revision: nil)
             length = size
@@ -177,6 +181,12 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
         let ext = url.pathExtension.lowercased()
         let suffix = ["mp4","mov","m4v","mp3","m4a"].contains(ext) ? ext : "mp4"
         playbackURL = URL(string: "sceneo-media://stream/\(UUID().uuidString).\(suffix)")!
+    }
+
+    var mediaID: String { source.absoluteString + "|" + String(length) + "|" + (revision ?? "") }
+
+    func previewStream() -> NetworkStream {
+        NetworkStream(connection: connection, url: source, length: length, revision: revision)
     }
 
     func asset() -> AVURLAsset {

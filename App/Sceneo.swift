@@ -9,8 +9,14 @@ import UniformTypeIdentifiers
     private let folder = URL.applicationSupportDirectory.appending(path: "Sceneo")
 
     private let memory: Bool
-    init(memory: Bool = false) {
+    private let network: Bool
+    init(memory: Bool = false, share: SharedFolder? = nil) {
+        network = memory || share != nil
         self.memory = memory
+        if let share {
+            catalog = try? Catalog(path: share.database.path)
+            return
+        }
         if memory { resetMemory(); return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -28,11 +34,14 @@ import UniformTypeIdentifiers
     }
 
     func networkMovie(id: String, title: String) throws -> Movie {
-        guard memory, let catalog else { throw NetworkProblem.connection }
-        if let movie = movies.first(where: { $0.id == id }) { return movie }
+        guard network, let catalog else { throw NetworkProblem.connection }
+        if let existing = try catalog.movie(id: id) {
+            movies = [existing]
+            return existing
+        }
         try catalog.add(id: id, title: title)
-        movies = try catalog.list()
-        guard let movie = movies.first(where: { $0.id == id }) else { throw NetworkProblem.connection }
+        guard let movie = try catalog.movie(id: id) else { throw NetworkProblem.connection }
+        movies = [movie]
         return movie
     }
 
@@ -111,7 +120,8 @@ import UniformTypeIdentifiers
         guard let catalog else { return }
         do {
             try action(catalog)
-            movies = try catalog.list()
+            if network, let id = movies.first?.id { movies = try [catalog.movie(id: id)].compactMap { $0 } }
+            else { movies = try catalog.list() }
         } catch { self.error = "Could not update the library." }
     }
 
@@ -119,17 +129,19 @@ import UniformTypeIdentifiers
         guard let catalog else { return }
         do {
             try catalog.toggle(movie.id)
-            movies = try catalog.list()
+            if network, let id = movies.first?.id { movies = try [catalog.movie(id: id)].compactMap { $0 } }
+            else { movies = try catalog.list() }
         } catch { self.error = "Could not update favorites." }
     }
 }
 
 @main struct SceneoApp: App {
+    @StateObject private var shares = SharedFolders()
     @StateObject private var library = Library()
     @StateObject private var preview = Preview()
     var body: some SwiftUI.Scene {
         WindowGroup {
-            Root().environmentObject(library).environmentObject(preview).tint(.indigo)
+            Root().environmentObject(shares).environmentObject(library).environmentObject(preview).tint(.indigo)
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
                 .task {
                     if ProcessInfo.processInfo.arguments.contains("--sceneo-smoke") {
@@ -161,6 +173,12 @@ struct Root: View {
     @State private var selection: SectionID? = .home
     @State private var picker = false
     @State private var network = false
+    @State private var addingSMB = false
+    @State private var savedFolder: SharedFolder?
+
+    private var networkShelf: some View {
+        FolderShelf(open: { savedFolder = $0 }, add: { addingSMB = true })
+    }
     @AppStorage("audioLanguage") private var audioLanguage = ""
     @AppStorage("subtitleLanguage") private var subtitleLanguage = ""
     @AppStorage("skipSeconds") private var skipSeconds = 10
@@ -186,7 +204,10 @@ struct Root: View {
     }
 
     private var libraryPage: some View {
-        List {
+        let visible = filtered
+        return List {
+            networkShelf
+            if library.movies.isEmpty { importButton } else {
             Section {
                 Picker("Show", selection: $filter) {
                     ForEach(["All", "Watchlist", "Watched", "Unwatched", "Favorites"], id: \.self) { Text($0) }
@@ -197,7 +218,8 @@ struct Root: View {
                 }
                 Toggle("Sort by title", isOn: $alphabetical)
             }
-            Section("\(filtered.count) videos") { rows(filtered) }
+            Section("\(visible.count) on device") { rows(visible) }
+            }
         }
         .onChange(of: library.movies.map(\.collection)) { _, names in
             if !names.contains(collection) { collection = "" }
@@ -222,6 +244,8 @@ struct Root: View {
             }
         }
         .sheet(isPresented: $network) { NetworkBrowser() }
+        .sheet(isPresented: $addingSMB) { NetworkBrowser(source: .smb) }
+        .sheet(item: $savedFolder) { NetworkBrowser(saved: $0) }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.movie]) { result in
             switch result {
             case .success(let source): Task { await library.add(source) }
@@ -232,6 +256,36 @@ struct Root: View {
             set: { if !$0 { library.error = nil } })) {
             Button("OK") { library.error = nil }
         } message: { Text(library.error ?? "") }
+    }
+
+    private var homePage: some View {
+        List {
+            let unfinished = library.movies.filter { $0.position > 0 }
+            let featured = unfinished.first ?? library.movies.first
+            if let hero = featured {
+                NavigationLink { Details(id: hero.id) } label: {
+                    SpotlightCard(movie: hero, url: library.url(hero))
+                }.listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+            } else {
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("Your cinema", systemImage: "film.stack.fill").font(.title.bold())
+                        Text("Connect a shared folder below or import a video to watch offline.")
+                        importButton.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.indigo)
+                    }.foregroundStyle(.white).padding(.vertical, 16)
+                }.listRowBackground(LinearGradient(colors: [.indigo, .black], startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+            networkShelf
+            let queued = library.movies.filter(\.queued)
+            let favorites = library.movies.filter(\.favorite)
+            if unfinished.count > 1 { Section("Continue watching") { rows(Array(unfinished.dropFirst())) } }
+            if !queued.isEmpty { Section("Watchlist") { rows(queued) } }
+            if library.movies.count > 1 {
+                let recent = library.movies.prefix(9).filter { $0.id != featured?.id }
+                Section("Recently added") { rows(Array(recent.prefix(8))) }
+            }
+            if !favorites.isEmpty { Section("Favorites") { rows(favorites) } }
+        }
     }
 
     func page(_ section: SectionID) -> some View {
@@ -271,35 +325,19 @@ struct Root: View {
                     ContentUnavailableView("Downloads unavailable", systemImage: section.icon,
                         description: Text("To stream without downloading, open Network from Home or Library."))
                 case .search:
+                    let terms = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                     let matches = library.movies.filter { movie in
-                        query.split(whereSeparator: { $0.isWhitespace }).allSatisfy { term in
-                            [movie.title, movie.collection, movie.tags].contains { $0.localizedStandardContains(String(term)) }
+                        terms.allSatisfy { term in
+                            [movie.title, movie.collection, movie.tags].contains { $0.localizedStandardContains(term) }
                         }
                     }
                     List { rows(matches) }.searchable(text: $query, prompt: "Title, collection, or tag")
                         .overlay { if matches.isEmpty { ContentUnavailableView.search(text: query) } }
                 default:
-                    if library.movies.isEmpty {
-                        ContentUnavailableView {
-                            Label("Your first movie", systemImage: "film.stack")
-                        } description: {
-                            Text("Choose a video from Files. Sceneo will keep a local copy.")
-                        } actions: {
-                            importButton.buttonStyle(.borderedProminent)
-                            networkButton
-                        }
-                    } else if section == .library {
+                    if section == .library {
                         libraryPage
                     } else {
-                        List {
-                            let unfinished = library.movies.filter { $0.position > 0 }
-                            let queued = library.movies.filter(\.queued)
-                            let favorites = library.movies.filter(\.favorite)
-                            if !unfinished.isEmpty { Section("Continue watching") { rows(unfinished) } }
-                            if !queued.isEmpty { Section("Watchlist") { rows(queued) } }
-                            Section("Recently added") { rows(Array(library.movies.prefix(8))) }
-                            if !favorites.isEmpty { Section("Favorites") { rows(favorites) } }
-                        }
+                        homePage
                     }
                 }
             }
@@ -329,8 +367,11 @@ struct Root: View {
                 Details(id: movie.id)
             } label: {
                 HStack {
-                    Image(systemName: movie.favorite ? "heart.fill" : "film")
-                        .foregroundStyle(.indigo).font(.title2)
+                    Artwork(url: library.url(movie)).frame(width: 96, height: 58)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .overlay(alignment: .topTrailing) {
+                            if movie.favorite { Image(systemName: "heart.fill").foregroundStyle(.pink).padding(5) }
+                        }
                     VStack(alignment: .leading) {
                         Text(movie.title).font(.headline)
                         if movie.watched { Label("Watched", systemImage: "checkmark.circle").font(.caption) }
@@ -348,6 +389,7 @@ struct Root: View {
 
 struct Details: View {
     let id: String
+    var stream: NetworkStream? = nil
     @State private var token = UUID()
     @State private var playing = false
     @Environment(\.dismiss) var dismiss
@@ -363,7 +405,7 @@ struct Details: View {
 
     var body: some View {
         if let movie = library.movies.first(where: { $0.id == id }) {
-            let url = library.url(movie)
+            let url = stream?.playbackURL ?? library.url(movie)
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     Color.black.aspectRatio(16/9, contentMode: .fit).overlay {
@@ -373,7 +415,8 @@ struct Details: View {
                             Text(preview.owner == token ? preview.message : "Sceneo").foregroundStyle(.white)
                         }
                     }.clipShape(RoundedRectangle(cornerRadius: 16))
-                    Text(movie.title).font(.largeTitle.bold())
+                    if stream != nil { Label("Streaming from SMB", systemImage: "network").font(.caption.bold()).foregroundStyle(.secondary) }
+                    Text(movie.title).font(.title.bold())
                     Button {
                         preview.stop()
                         playing = true
@@ -381,6 +424,7 @@ struct Details: View {
                         Label(movie.position > 0 ? "Resume" : "Play", systemImage: "play.fill")
                             .frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent).controlSize(.large)
+                    if stream == nil {
                     Button {
                         library.favorite(movie)
                     } label: {
@@ -409,6 +453,7 @@ struct Details: View {
                         }
                         Button("Cancel", role: .cancel) {}
                     }
+                    }
                     if preview.owner == token && (preview.player != nil || preview.selecting) {
                         if preview.player != nil {
                             Button {
@@ -420,9 +465,10 @@ struct Details: View {
                         }
                         Button("Stop preview") { preview.stop(token) }
                     } else {
-                        Button("Preview scene") { preview.start(url, token: token, title: movie.title, catalog: library.catalog) }
-                        Button("Reanalyze video") { preview.start(url, token: token, title: movie.title, catalog: library.catalog, refresh: true) }
+                        Button("Preview scene") { preview.start(url, token: token, title: movie.title, catalog: library.catalog, stream: stream) }
+                        if stream == nil { Button("Reanalyze video") { preview.start(url, token: token, title: movie.title, catalog: library.catalog, stream: stream, refresh: true) } }
                     }
+                    if stream == nil {
                     Button("Remove from Sceneo", role: .destructive) { removing = true }
                         .confirmationDialog("Remove this imported copy?", isPresented: $removing, titleVisibility: .visible) {
                             Button("Remove copy and progress", role: .destructive) {
@@ -434,15 +480,16 @@ struct Details: View {
                         } message: {
                             Text("This deletes the Sceneo copy, bookmarks and progress. The original in Files stays where it is.")
                         }
+                    }
                 }.padding()
             }
             .onAppear {
-                if !opened && automatic && phase == .active { preview.start(url, token: token, title: movie.title, catalog: library.catalog) }
+                if !opened && automatic && phase == .active { preview.start(url, token: token, title: movie.title, catalog: library.catalog, stream: stream) }
                 opened = true
             }
             .onChange(of: phase) { _, value in if value != .active { preview.stop(token) } }
             .onDisappear { preview.stop(token) }
-            .fullScreenCover(isPresented: $playing) { FullPlayer(movie: movie, url: url) }
+            .fullScreenCover(isPresented: $playing) { FullPlayer(movie: movie, url: url, stream: stream) }
         }
     }
 }

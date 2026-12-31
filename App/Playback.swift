@@ -2,9 +2,10 @@ import SwiftUI
 import AVKit
 
 enum Analyzer {
-    static func best(in url: URL, limit: Double, mode: Int) async throws -> PreviewSegment? {
-        let asset = AVURLAsset(url: url)
+    static func best(in asset: AVURLAsset, remote: Bool, limit: Double, mode: Int) async throws -> PreviewSegment? {
         let duration = try await asset.load(.duration)
+        // A single continuous read avoids seeking across a remote movie for analysis.
+        if remote { return PreviewSegment.candidates(duration: duration.seconds, limit: limit).first }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.maximumSize = CGSize(width: 128, height: 128)
         generator.appliesPreferredTrackTransform = true
@@ -44,6 +45,7 @@ enum Analyzer {
     @Published private(set) var muted = true
     @Published private(set) var selecting = false
     @Published private(set) var message = ""
+    private var network: NetworkStream?
     private var analysis: Task<Void, Never>?
     private var status: NSKeyValueObservation?
     private var end: NSObjectProtocol?
@@ -63,19 +65,24 @@ enum Analyzer {
         end = nil
         player?.pause()
         player = nil
+        network?.cancel()
+        network = nil
         muted = true
         selecting = false
         owner = nil
         message = ""
     }
 
-    func start(_ url: URL, token: UUID, title: String, catalog: Catalog?, refresh: Bool = false) {
+    func start(_ url: URL, token: UUID, title: String, catalog: Catalog?, stream: NetworkStream? = nil, refresh: Bool = false) {
         stop()
         owner = token
         message = "Selecting a scene…"
         selecting = true
+        let remote = stream?.previewStream()
+        network = remote
         analysis = Task { [weak self] in
-            let id = url.lastPathComponent
+            let asset = remote?.asset() ?? AVURLAsset(url: url)
+            let id = remote?.mediaID ?? url.lastPathComponent
             let defaults = UserDefaults.standard
             let profile = AnalysisProfile(rawValue: defaults.string(forKey: "profile") ?? "") ?? .automatic
             let mode = profile.mode(for: title)
@@ -85,7 +92,7 @@ enum Analyzer {
             var segment: PreviewSegment?
             if !refresh { segment = try? catalog?.cached(id: id, version: version) }
             if segment == nil {
-                segment = try? await Analyzer.best(in: url, limit: Double(limit), mode: mode)
+                segment = try? await Analyzer.best(in: asset, remote: remote != nil, limit: Double(limit), mode: mode)
                 if let segment, !Task.isCancelled {
                     try? catalog?.cache(segment, id: id, version: version)
                 }
@@ -93,7 +100,8 @@ enum Analyzer {
             guard !Task.isCancelled, let self, self.owner == token else { return }
             self.selecting = false
             guard let segment else { self.message = "No preview available"; return }
-            let item = AVPlayerItem(url: url)
+            let item = AVPlayerItem(asset: asset)
+            if remote != nil { item.preferredForwardBufferDuration = 2 }
             item.forwardPlaybackEndTime = CMTime(seconds: segment.start + segment.length, preferredTimescale: 600)
             let video = AVPlayer(playerItem: item)
             video.isMuted = true

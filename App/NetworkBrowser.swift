@@ -1,10 +1,23 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct NetworkBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var preview: Preview
     @StateObject private var temporary = Library(memory: true)
-    @State private var kind = SourceKind.direct
+    @EnvironmentObject private var shares: SharedFolders
+    let saved: SharedFolder?
+    @State private var kind: SourceKind
+    @State private var share: SharedFolder?
+    @State private var remember = true
+    @State private var label = ""
+    @State private var search = ""
+    @State private var started = false
+
+    init(saved: SharedFolder? = nil, source: SourceKind = .direct) {
+        self.saved = saved
+        _kind = State(initialValue: saved == nil ? source : .smb)
+    }
     @State private var address = ""
     @State private var user = ""
     @State private var password = ""
@@ -20,6 +33,7 @@ struct NetworkBrowser: View {
     @State private var ids = [URL: String]()
 
     private struct StreamSelection: Identifiable {
+        let library: Library
         let movie: Movie
         let stream: NetworkStream
         var id: String { movie.id }
@@ -35,18 +49,25 @@ struct NetworkBrowser: View {
                                 browse(connection, folders[folders.count - 2], up: true)
                             }
                         }
-                        Button("Disconnect", role: .destructive) { reset() }
+                        Button("Refresh", systemImage: "arrow.clockwise") { browse(connection, current) }
+                        Button("Disconnect", role: .destructive) {
+                            if saved != nil { dismiss() } else { reset() }
+                        }
                     } header: { Text(current.host ?? "Server") }
                     Section(folders.count > 1 ? current.lastPathComponent : "Files") {
                         if entries.isEmpty { Text("Empty folder") }
-                        ForEach(entries) { entry in
+                        TextField("Filter this folder", text: $search).autocorrectionDisabled()
+                        let visible = search.isEmpty ? entries : entries.filter { $0.name.localizedStandardContains(search) }
+                        if visible.isEmpty && !entries.isEmpty { Text("No matches") }
+                        ForEach(visible) { entry in
+                            let playable = kind != .smb || Self.isVideo(entry.url)
                             Button {
                                 if entry.folder { browse(connection, entry.url) }
                                 else { play(connection, entry.url) }
                             } label: {
-                                Label(entry.name, systemImage: entry.folder ? "folder" : "play.rectangle")
+                                Label(entry.name, systemImage: entry.folder ? "folder.fill" : (playable ? "play.rectangle.fill" : "doc"))
                                     .lineLimit(2)
-                            }
+                            }.disabled(!entry.folder && !playable)
                         }
                     }
                 } else {
@@ -54,10 +75,12 @@ struct NetworkBrowser: View {
                         Picker("Source", selection: $kind) {
                             ForEach(SourceKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         }
+                        .disabled(saved != nil)
                         .onChange(of: kind) { _, _ in reset() }
                         TextField(placeholder, text: $address)
                             .keyboardType(.URL).textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                            .autocorrectionDisabled().disabled(saved != nil)
+                        if kind == .smb { TextField("Library name (optional)", text: $label) }
                     } footer: {
                         Text(kind == .direct ? "Use a direct video file link with byte-range support. Playlists and website links aren’t supported." :
                                 "Enter a folder address. Sceneo only lists and reads files.")
@@ -67,6 +90,7 @@ struct NetworkBrowser: View {
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                         SecureField("Password", text: $password)
                         if kind == .smb {
+                            Toggle("Remember sign-in in Keychain", isOn: $remember)
                             Toggle("Require SMB 3 encryption", isOn: $encrypted)
                             if !encrypted { Text("This may expose file contents. Only use a trusted network.").foregroundStyle(.orange) }
                         } else if address.lowercased().hasPrefix("http://") {
@@ -76,13 +100,13 @@ struct NetworkBrowser: View {
                         }
                     }
                     Section {
-                        Button(kind == .direct ? "Stream video" : "Connect") { connect() }
+                        Button(kind == .direct ? "Stream video" : (kind == .smb && saved == nil ? "Add to Library" : "Connect")) { connect() }
                             .disabled(address.isEmpty)
                         if !ids.isEmpty {
                             Button("Clear network session", role: .destructive) { reset() }
                         }
                     } footer: {
-                        Text("Connection details, network bookmarks, subtitles and progress stay in memory until you disconnect or close this window.")
+                        Text(kind == .smb ? "Sceneo remembers this folder and your progress. Videos stay on the server and stream when opened." : "This session and its progress are temporary.")
                     }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
@@ -96,14 +120,41 @@ struct NetworkBrowser: View {
                     }.padding(28).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
                 }
             }
-            .navigationTitle("Network")
+            .navigationTitle(share?.title ?? saved?.title ?? "Network")
+            .task {
+                guard !started, let saved else { return }
+                started = true
+                label = saved.label
+                address = saved.root.absoluteString
+                encrypted = saved.encrypted
+                remember = saved.remembered
+                if saved.needsLogin {
+                    guard let login = await shares.login(saved), !Task.isCancelled else { return }
+                    user = login.user
+                    password = login.password
+                }
+                connect(restoring: true)
+            }
             .toolbar { Button("Done") { cancel(); dismiss() } }
             .interactiveDismissDisabled(operation != nil)
             .fullScreenCover(item: $active) { selection in
-                FullPlayer(movie: selection.movie, url: selection.stream.playbackURL, stream: selection.stream)
-                    .environmentObject(temporary)
+                if share != nil {
+                    NavigationStack {
+                        Details(id: selection.id, stream: selection.stream)
+                            .toolbar { Button("Done") { active = nil } }
+                    }.environmentObject(selection.library)
+                } else {
+                    FullPlayer(movie: selection.movie, url: selection.stream.playbackURL, stream: selection.stream)
+                        .environmentObject(selection.library)
+                }
             }
         }
+    }
+
+    private static func isVideo(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return UTType(filenameExtension: ext)?.conforms(to: .movie) == true ||
+            ["mp4", "mov", "m4v", "mkv", "avi", "webm", "mpg", "mpeg", "ts", "m2ts", "3gp"].contains(ext)
     }
 
     private var placeholder: String {
@@ -122,6 +173,9 @@ struct NetworkBrowser: View {
 
     private func reset() {
         cancel()
+        share = nil
+        search = ""
+        label = ""
         connection = nil
         folders = []
         entries = []
@@ -144,12 +198,12 @@ struct NetworkBrowser: View {
             do { try await work() }
             catch {
                 guard generation == key, !Task.isCancelled else { return }
-                self.error = (error as? NetworkProblem ?? .connection).errorDescription
+                self.error = (error as? ShareError)?.errorDescription ?? (error as? NetworkProblem ?? .connection).errorDescription
             }
         }
     }
 
-    private func connect() {
+    private func connect(restoring: Bool = false) {
         perform {
             let server = try NetworkConnection(address: address, kind: kind, user: user,
                                                password: password, allowHTTP: allowHTTP)
@@ -160,6 +214,14 @@ struct NetworkBrowser: View {
             } else {
                 let items = try await server.list(server.root)
                 try Task.checkCancellation()
+                if kind == .smb {
+                    if restoring { share = saved }
+                    else {
+                        share = try shares.save(root: server.root, label: label, encrypted: encrypted,
+                                                user: user, password: password, remember: remember)
+                    }
+                    user = ""
+                }
                 connection = server
                 entries = items
                 folders = [server.root]
@@ -173,7 +235,10 @@ struct NetworkBrowser: View {
             let items = try await server.list(url)
             try Task.checkCancellation()
             entries = items
-            if up { folders.removeLast() } else { folders.append(url) }
+            if url != folders.last {
+                search = ""
+                if up { folders.removeLast() } else { folders.append(url) }
+            }
         }
     }
 
@@ -184,10 +249,11 @@ struct NetworkBrowser: View {
     private func open(_ server: NetworkConnection, _ url: URL) async throws {
         let stream = try await server.open(url)
         try Task.checkCancellation()
-        let id = ids[url] ?? UUID().uuidString
-        let movie = try temporary.networkMovie(id: id, title: stream.title)
-        ids[url] = id
+        let library = share.map { Library(share: $0) } ?? temporary
+        let id = share == nil ? (ids[url] ?? UUID().uuidString) : stream.mediaID
+        let movie = try library.networkMovie(id: id, title: stream.title)
+        if share == nil { ids[url] = id }
         preview.stop()
-        active = StreamSelection(movie: movie, stream: stream)
+        active = StreamSelection(library: library, movie: movie, stream: stream)
     }
 }
