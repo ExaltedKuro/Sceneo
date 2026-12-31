@@ -2,7 +2,7 @@ import SwiftUI
 import AVKit
 import VLCKit
 
-@MainActor final class FloatingPlayer: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+@MainActor final class FloatingPlayer: NSObject, ObservableObject, @preconcurrency AVPictureInPictureControllerDelegate {
     private var controller: AVPictureInPictureController?
     private weak var layer: AVPlayerLayer?
     @Published var active = false
@@ -128,7 +128,7 @@ final class VideoInput: InputStream, @unchecked Sendable {
     override func close() { status = .closed }
     override var streamStatus: Stream.Status { status }
     override var hasBytesAvailable: Bool { status == .open && offset < reader.length }
-    override func setProperty(_ property: AnyObject?, forKey key: Stream.PropertyKey) -> Bool {
+    override func setProperty(_ property: Any?, forKey key: Stream.PropertyKey) -> Bool {
         guard key == .fileCurrentOffsetKey, let value = (property as? NSNumber)?.int64Value,
               value >= 0, value <= reader.length else { return false }
         offset = value
