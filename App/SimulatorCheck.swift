@@ -148,6 +148,8 @@ import Foundation
             full.captions.adjust(delay: -0.5, enabled: false)
             guard full.captions.visible.isEmpty else { return }
             full.captions.adjust(delay: -0.5, enabled: true)
+            stage = "local scrub images and rapid seeks"
+            guard try await NetworkCheck.verifyScrubbing(full, url: copy, stream: nil) else { return }
             stage = "external subtitle seek"
             guard await full.seek(8.5), full.captions.visible == "Última secuencia" else { return }
             full.player.play()

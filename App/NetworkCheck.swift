@@ -3,6 +3,38 @@ import Foundation
 import AVFoundation
 
 @MainActor enum NetworkCheck {
+    static func verifyScrubbing(_ session: FullPlayback, url: URL, stream: NetworkStream?) async throws -> Bool {
+        session.player.pause()
+        guard let duration = session.duration, duration > 9, await session.seek(2) else { return false }
+        let frames = ScrubFrames()
+        defer { frames.stop() }
+        frames.update(3, duration: duration, url: url, stream: stream)
+        for _ in 0..<100 {
+            if frames.image != nil || frames.unavailable { break }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        guard let first = frames.image else { return false }
+        for sample in [4.0, 5, 7, 8] { frames.update(sample, duration: duration, url: url, stream: stream) }
+        for _ in 0..<100 {
+            if frames.image !== first || frames.unavailable { break }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        guard let second = frames.image, second !== first,
+              abs(session.player.currentTime().seconds - 2) < 0.15 else { return false }
+        frames.stop()
+        session.requestPosition(1)
+        session.skip(by: 3)
+        session.skip(by: 4)
+        session.skip(by: -2)
+        guard session.pendingPosition == 6 else { return false }
+        for _ in 0..<100 {
+            if session.pendingPosition == nil { break }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        return session.pendingPosition == nil && !session.seekFailed && session.player.rate == 0 &&
+            abs(session.player.currentTime().seconds - 6) < 0.25
+    }
+
     static func run() async -> String {
         guard let password = ProcessInfo.processInfo.environment["SCENEO_FIXTURE_PASSWORD"],
               !password.isEmpty else { return "LOCAL ONLY" }
@@ -125,6 +157,10 @@ import AVFoundation
                     guard player.ready, let item = player.player.currentItem else {
                         errors.append(stage + " " + (player.failure ?? "not ready"))
                         continue
+                    }
+                    stage = name + " scrub images and rapid seeks"
+                    guard try await verifyScrubbing(player, url: stream.playbackURL, stream: stream) else {
+                        errors.append(stage); continue
                     }
                     stage = name + " seek"
                     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)

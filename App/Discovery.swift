@@ -61,7 +61,8 @@ struct LibraryHit: Identifiable {
         var visited = Set<URL>()
         var failed = 0
         while let directory = pending.popLast(), !Task.isCancelled {
-            guard visited.insert(directory).inserted else { continue }
+            while FullPlayback.isBusy && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(500)) }
+            guard !Task.isCancelled, visited.insert(directory).inserted else { continue }
             do {
                 let rows = try await server.list(directory)
                 try Task.checkCancellation()

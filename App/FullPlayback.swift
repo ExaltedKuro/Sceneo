@@ -25,6 +25,8 @@ import Foundation
     private var resumeAfterInterruption = false
     private var activeSession = false
     private static weak var current: FullPlayback?
+    static var isBusy: Bool { current != nil }
+    private var recorded = false
 
     func open(_ movie: Movie, url: URL, library: Library, language: String, subtitleLanguage: String = "",
               stream: NetworkStream? = nil) async {
@@ -39,8 +41,10 @@ import Foundation
         failure = nil
         finished = false
         network = stream
+        stream?.enablePlaybackCache()
         let asset = stream?.asset() ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
+        if stream != nil { item.preferredForwardBufferDuration = 8 }
         player.replaceCurrentItem(with: item)
         observe(item)
         do {
@@ -127,15 +131,69 @@ import Foundation
         player.volume = level
     }
 
+    @Published private(set) var pendingPosition: Double?
+    @Published private(set) var seekFailed = false
+    private var seekJob: Task<Void, Never>?
+    private var seekID = UUID()
+
+    // Publish the destination immediately. Subsequent taps extend that destination
+    // even when AVFoundation has not finished decoding the previous seek.
+    func skip(by delta: Double) {
+        guard let duration,
+              let target = PlaybackPolicy.jump(current: player.currentTime().seconds, pending: pendingPosition,
+                                               by: delta, duration: duration) else { return }
+        requestPosition(target)
+    }
+
+    func requestPosition(_ seconds: Double) {
+        guard ready, let item = player.currentItem, item.status == .readyToPlay,
+              let target = PlaybackPolicy.target(seconds, duration: playbackDuration(item)) else { return }
+        let replacing = pendingPosition != nil
+        let token = beginSeek(target)
+        seekJob = Task { [weak self] in
+            if replacing { try? await Task.sleep(for: .milliseconds(45)) }
+            guard let self, !Task.isCancelled, self.seekID == token else { return }
+            _ = await self.move(to: target, item: item, token: token, interactive: true)
+        }
+    }
+
+    private func invalidateSeek() {
+        seekID = UUID()
+        seekJob?.cancel()
+        seekJob = nil
+        if pendingPosition != nil {
+            player.currentItem?.cancelPendingSeeks()
+            pendingPosition = nil
+        }
+    }
+
+    private func beginSeek(_ target: Double) -> UUID {
+        invalidateSeek()
+        pendingPosition = target
+        seekFailed = false
+        return seekID
+    }
+
+    // Bookmarks, replay and subtitle synchronization still require exact timing.
     @discardableResult
     func seek(_ seconds: Double) async -> Bool {
-        guard ready, let item = player.currentItem, item.status == .readyToPlay else { return false }
-        let duration = playbackDuration(item)
-        guard let target = PlaybackPolicy.target(seconds, duration: duration) else { return false }
+        guard ready, let item = player.currentItem, item.status == .readyToPlay,
+              let target = PlaybackPolicy.target(seconds, duration: playbackDuration(item)) else { return false }
+        let token = beginSeek(target)
+        return await move(to: target, item: item, token: token, interactive: false)
+    }
+
+    private func move(to target: Double, item: AVPlayerItem, token: UUID, interactive: Bool) async -> Bool {
+        let end = playbackDuration(item)
+        let tolerance = interactive && target > 0 && target < end
+            ? CMTime(seconds: 0.12, preferredTimescale: 600) : .zero
         let ok = await player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                                   toleranceBefore: .zero, toleranceAfter: .zero)
-        guard ok, player.currentItem === item else { return false }
-        finished = target >= duration
+                                   toleranceBefore: tolerance, toleranceAfter: tolerance)
+        guard seekID == token, player.currentItem === item, ready else { return false }
+        pendingPosition = nil
+        seekJob = nil
+        guard ok else { seekFailed = true; return false }
+        finished = target >= end
         captions.refresh()
         return true
     }
@@ -152,7 +210,7 @@ import Foundation
     }
 
     func checkpoint() {
-        guard ready, let id = movieID, let item = player.currentItem else { return }
+        guard ready, pendingPosition == nil, let id = movieID, let item = player.currentItem else { return }
         let time = player.currentTime().seconds
         let duration = playbackDuration(item)
         guard time.isFinite, time >= 0, duration.isFinite, duration > 0 else { return }
@@ -170,7 +228,7 @@ import Foundation
                 }.store(in: &observers)
         }
         listen(.AVPlayerItemDidPlayToEndTime, object: item) { model, _ in
-            guard let id = model.movieID else { return }
+            guard model.pendingPosition == nil || model.pendingPosition == model.duration, let id = model.movieID else { return }
             model.finished = true
             model.library?.update { try $0.watched(true, id: id) }
             if model.repeatOne {
@@ -220,7 +278,10 @@ import Foundation
             .sink { [weak self] status in
                 if status == .playing, let self, self.ready, let id = self.movieID {
                     self.finished = false
-                    self.library?.recordPlayback(id, stream: self.network)
+                    if !self.recorded {
+                        self.recorded = true
+                        self.library?.recordPlayback(id, stream: self.network)
+                    }
                 }
                 if status == .paused { self?.checkpoint() }
             }.store(in: &observers)
@@ -236,13 +297,18 @@ import Foundation
         checkpoint()
         ready = false
         player.pause()
+        invalidateSeek()
         failure = message
+        if Self.current === self { Self.current = nil }
     }
 
     func close() {
         observers.removeAll()
         captions.disconnect()
         checkpoint()
+        invalidateSeek()
+        recorded = false
+        seekFailed = false
         ready = false
         player.pause()
         player.replaceCurrentItem(with: nil)

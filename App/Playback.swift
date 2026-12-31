@@ -139,11 +139,95 @@ struct PreviewSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> Surface { Surface() }
     func updateUIView(_ view: Surface, context: Context) {
         (view.layer as? AVPlayerLayer)?.videoGravity = fill ? .resizeAspectFill : .resizeAspect
-        (view.layer as? AVPlayerLayer)?.player = player
+        if let layer = view.layer as? AVPlayerLayer, layer.player !== player { layer.player = player }
+    }
+}
+
+// One decoder per drag. Keep only the latest requested frame when the finger
+// moves faster than the server can supply images.
+@MainActor final class ScrubFrames: ObservableObject {
+    @Published private(set) var image: CGImage?
+    @Published private(set) var unavailable = false
+    private var generator: AVAssetImageGenerator?
+    private var remote: NetworkStream?
+    private var job: Task<Void, Never>?
+    private var wanted: Double?
+    private var previous: Double?
+    private var epoch = UUID()
+    private let cache = NSCache<NSNumber, CGImage>()
+
+    init() {
+        cache.countLimit = 24
+        cache.totalCostLimit = 6 * 1024 * 1024
+    }
+
+    func update(_ position: Double, duration: Double, url: URL, stream: NetworkStream?) {
+        guard duration.isFinite, duration > 0, position.isFinite else { return }
+        let step = duration < 60 ? 0.2 : 0.5
+        let target = max(0, min(duration - 0.05, (position / step).rounded() * step))
+        guard target != previous else { return }
+        previous = target
+        unavailable = false
+        if let hit = cache.object(forKey: NSNumber(value: target)) {
+            wanted = nil
+            image = hit
+            return
+        }
+        wanted = target
+        guard job == nil else { return }
+        if generator == nil {
+            remote = stream?.previewStream()
+            let decoder = AVAssetImageGenerator(asset: remote?.asset() ?? AVURLAsset(url: url))
+            decoder.appliesPreferredTrackTransform = true
+            decoder.maximumSize = CGSize(width: 320, height: 180)
+            let tolerance = CMTime(seconds: min(0.3, duration / 30), preferredTimescale: 600)
+            decoder.requestedTimeToleranceBefore = tolerance
+            decoder.requestedTimeToleranceAfter = tolerance
+            generator = decoder
+        }
+        guard let generator else { return }
+        let token = epoch
+        job = Task { [weak self] in
+            guard let self else { return }
+            defer { if epoch == token { job = nil } }
+            while !Task.isCancelled && epoch == token {
+                try? await Task.sleep(for: .milliseconds(stream == nil ? 35 : 85))
+                guard !Task.isCancelled, epoch == token, let time = wanted else { break }
+                wanted = nil
+                let result = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600))
+                guard !Task.isCancelled, epoch == token else { break }
+                if let frame = result?.image {
+                    cache.setObject(frame, forKey: NSNumber(value: time), cost: frame.bytesPerRow * frame.height)
+                    if previous == time || wanted != nil { image = frame }
+                } else if previous == time {
+                    image = nil
+                    unavailable = true
+                }
+                if wanted == nil { break }
+            }
+        }
+    }
+
+    func stop() {
+        epoch = UUID()
+        job?.cancel()
+        job = nil
+        generator?.cancelAllCGImageGeneration()
+        generator = nil
+        remote?.cancel()
+        remote = nil
+        wanted = nil
+        previous = nil
+        image = nil
+        unavailable = false
     }
 }
 
 struct FullPlayer: View {
+    @StateObject private var frames = ScrubFrames()
+    @State private var buffered = 0.0
+    @State private var waiting = false
+    @State private var waitingSince: Date?
     @EnvironmentObject var library: Library
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) var phase
@@ -252,9 +336,10 @@ struct FullPlayer: View {
 
     private func jump(_ delta: Int) {
         interaction = Date()
-        let target = session.player.currentTime().seconds + Double(delta)
+        session.skip(by: Double(delta))
+        if let target = session.pendingPosition { elapsed = target }
         notice = (delta > 0 ? "+" : "") + "\(delta)s"
-        Task { await session.seek(target) }
+
     }
 
     private var gestures: some View {
@@ -283,16 +368,66 @@ struct FullPlayer: View {
         }.font(.title2.bold()).foregroundStyle(.white).shadow(radius: 5)
     }
 
+    private func timeLabel(_ value: Double) -> Text {
+        Text(Duration.seconds(value).formatted(.time(pattern: .hourMinuteSecond)))
+    }
+
+    private var floatingPreview: some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Color.black
+                if let image = frames.image {
+                    Image(decorative: image, scale: 1).resizable().scaledToFit()
+                } else if frames.unavailable {
+                    Image(systemName: "film").foregroundStyle(.secondary)
+                } else { ProgressView() }
+            }.frame(width: 144, height: 81).clipShape(RoundedRectangle(cornerRadius: 8))
+            timeLabel(elapsed).font(.caption.bold().monospacedDigit())
+        }
+        .padding(5).background(.black.opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).stroke(.indigo, lineWidth: 2) }
+        .shadow(radius: 10)
+        .allowsHitTesting(false)
+    }
+
     private var timeline: some View {
         HStack {
-            Text(Duration.seconds(elapsed).formatted(.time(pattern: .hourMinuteSecond)))
-            Slider(value: $elapsed, in: 0...duration) { editing in
-                interaction = Date()
-                if editing { scrubbing = true }
-                else { Task { await session.seek(elapsed); scrubbing = false } }
-            }.accessibilityLabel("Playback position")
-            Text(Duration.seconds(duration).formatted(.time(pattern: .hourMinuteSecond)))
-        }.font(.caption.monospacedDigit()).padding(.horizontal)
+            timeLabel(elapsed)
+            GeometryReader { geometry in
+                let width = max(geometry.size.width, 1)
+                let x = min(width, max(0, width * CGFloat(elapsed / duration)))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.24)).frame(height: 5)
+                    Capsule().fill(.white.opacity(0.42)).frame(width: width * CGFloat(buffered), height: 5)
+                    Capsule().fill(Color(red: 0.72, green: 0.57, blue: 1)).frame(width: x, height: 5)
+                    Circle().fill(.white).frame(width: 15, height: 15).offset(x: x - 7.5)
+                }
+                .frame(width: width, height: 36)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                    scrubbing = true
+                    interaction = Date()
+                    elapsed = duration * Double(min(1, max(0, value.location.x / width)))
+                    frames.update(elapsed, duration: duration, url: url, stream: stream)
+                }.onEnded { value in
+                    elapsed = duration * Double(min(1, max(0, value.location.x / width)))
+                    frames.stop()
+                    session.requestPosition(elapsed)
+                    interaction = Date()
+                    scrubbing = false
+                })
+                .overlay {
+                    if scrubbing {
+                        floatingPreview.position(x: min(max(x, 30), max(30, width - 30)), y: -54)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Playback position")
+                .accessibilityValue(timeLabel(elapsed))
+                .accessibilityAdjustableAction { direction in jump(direction == .increment ? skip : -skip) }
+            }.frame(height: 36)
+            timeLabel(duration)
+        }.font(.caption.monospacedDigit()).padding(.horizontal).zIndex(2)
     }
 
     private var chrome: some View {
@@ -309,7 +444,7 @@ struct FullPlayer: View {
             }.padding(.horizontal, 10)
             Spacer()
             if session.ready {
-                transport
+                transport.opacity(scrubbing ? 0 : 1)
                 Spacer()
                 timeline
                 controls
@@ -339,6 +474,11 @@ struct FullPlayer: View {
             } else {
                 gestures.ignoresSafeArea()
                 if !session.ready { ProgressView("Opening video…") }
+                else if waiting && !scrubbing {
+                    ProgressView(session.pendingPosition == nil ? "Buffering…" : "Seeking…")
+                        .padding(10).background(.black.opacity(0.72), in: Capsule())
+                        .offset(y: visible ? -72 : 0).allowsHitTesting(false)
+                }
                 if visible || !session.ready || voiceOver { chrome }
                 if !notice.isEmpty {
                     Text(notice).bold().padding(12).background(.ultraThinMaterial, in: Capsule())
@@ -358,18 +498,30 @@ struct FullPlayer: View {
             notice = "Volume \(Int(session.level * 100))%"
             interaction = Date()
         }.onEnded { _ in volumeStart = nil })
+        .onChange(of: session.seekFailed) { _, failed in
+            if failed { notice = "Couldn’t jump to that time"; interaction = Date() }
+        }
         .task(id: session.ready) {
             guard session.ready else { return }
             interaction = Date()
             while !Task.isCancelled {
-                let time = session.player.currentTime().seconds
+                let time = session.pendingPosition ?? session.player.currentTime().seconds
+                let stalled = session.player.timeControlStatus == .waitingToPlayAtSpecifiedRate || session.pendingPosition != nil
+                if stalled && waitingSince == nil { waitingSince = Date() }
+                if !stalled { waitingSince = nil }
+                waiting = waitingSince.map { Date().timeIntervalSince($0) > 0.45 } ?? false
                 if let total = session.duration, total.isFinite && total > 0 { duration = total }
-                if !scrubbing && time.isFinite { elapsed = min(duration, max(0, time)) }
+                if !scrubbing && (visible || voiceOver) && time.isFinite {
+                    elapsed = min(duration, max(0, time))
+                    let ranges = session.player.currentItem?.loadedTimeRanges ?? []
+                    let range = ranges.map { $0.timeRangeValue }.first { $0.start.seconds <= time && $0.end.seconds >= time }
+                    buffered = min(1, max(0, (range?.end.seconds ?? time) / duration))
+                }
                 playing = session.player.rate != 0
                 let idle = Date().timeIntervalSince(interaction)
                 if idle > 0.85 && !notice.isEmpty { notice = "" }
                 if session.finished || (!playing && session.player.timeControlStatus == .paused) { visible = true }
-                if playing && visible && !scrubbing && !naming && !audioOptions && !subtitleOptions && hideDelay > 0 && idle > Double(hideDelay) {
+                if playing && visible && !waiting && !scrubbing && !naming && !audioOptions && !subtitleOptions && hideDelay > 0 && idle > Double(hideDelay) {
                     visible = false
                 }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -423,7 +575,7 @@ struct FullPlayer: View {
             }
         }
         .onChange(of: phase) { _, value in if value != .active { session.checkpoint() } }
-        .onDisappear { session.close() }
+        .onDisappear { frames.stop(); session.close() }
     }
 
     private func skipButton(_ amount: Int) -> some View {

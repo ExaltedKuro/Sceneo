@@ -3,11 +3,90 @@ import AVFoundation
 import UniformTypeIdentifiers
 import AMSMB2
 
-private final class OriginOnly: NSObject, URLSessionTaskDelegate {
+// Append URLSession's data chunks directly. Reject an ignored range before
+// downloading its body, and bound chunked responses even without Content-Length.
+private final class OriginOnly: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private final class Transfer {
+        let limit: Int
+        let result: CheckedContinuation<(Data, HTTPURLResponse), Error>
+        var data = Data()
+        var problem: NetworkProblem?
+
+        init(_ limit: Int, _ result: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+            self.limit = limit
+            self.result = result
+        }
+    }
+
+    // Registration can race cancellation. Only the serial delegate queue mutates a body.
+    private let lock = NSLock()
+    private var transfers = [Int: Transfer]()
+
+    func receive(_ task: URLSessionDataTask, limit: Int) async throws -> (Data, HTTPURLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { result in
+                lock.lock()
+                transfers[task.taskIdentifier] = Transfer(limit, result)
+                lock.unlock()
+                if Task.isCancelled { task.cancel() } else { task.resume() }
+            }
+        } onCancel: {
+            if self.lookup(task) != nil { task.cancel() }
+        }
+    }
+
+    private func lookup(_ task: URLSessionTask) -> Transfer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return transfers[task.taskIdentifier]
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
+        lookup(task)?.problem = .redirect
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let transfer = lookup(dataTask), let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        let listing = dataTask.originalRequest?.httpMethod == "PROPFIND"
+        switch http.statusCode {
+        case 300..<400: transfer.problem = .redirect
+        case 401, 403: transfer.problem = .permission
+        case 412: transfer.problem = .changed
+        default:
+            if http.statusCode != (listing ? 207 : 206) { transfer.problem = listing ? .listing : .unsupported }
+            else if http.expectedContentLength > Int64(transfer.limit) { transfer.problem = .response }
+        }
+        if transfer.problem == nil { transfer.data.reserveCapacity(min(262144, transfer.limit)) }
+        completionHandler(transfer.problem == nil ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let transfer = lookup(dataTask), transfer.problem == nil else { return }
+        guard data.count <= transfer.limit - transfer.data.count else {
+            transfer.problem = .response
+            dataTask.cancel()
+            return
+        }
+        transfer.data.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let transfer = transfers.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        guard let transfer else { return }
+        if let problem = transfer.problem { transfer.result.resume(throwing: problem) }
+        else if let error { transfer.result.resume(throwing: error) }
+        else if let response = task.response as? HTTPURLResponse {
+            transfer.result.resume(returning: (transfer.data, response))
+        } else { transfer.result.resume(throwing: NetworkProblem.response) }
     }
 }
 
@@ -15,6 +94,7 @@ final class NetworkConnection {
     let root: URL
     let kind: SourceKind
     private let smb: SMB2Manager?
+    private let receiver = OriginOnly()
     private let web: URLSession
     private let authorization: String?
 
@@ -30,7 +110,7 @@ final class NetworkConnection {
         config.httpCookieStorage = nil
         config.timeoutIntervalForRequest = 20
         config.httpMaximumConnectionsPerHost = 3
-        web = URLSession(configuration: config, delegate: OriginOnly(), delegateQueue: nil)
+        web = URLSession(configuration: config, delegate: receiver, delegateQueue: nil)
         if kind == .smb {
             let credential = user.isEmpty ? nil : URLCredential(user: user, password: password, persistence: .none)
             guard let manager = SMB2Manager(url: url, credential: credential) else { throw NetworkProblem.address }
@@ -90,35 +170,15 @@ final class NetworkConnection {
         request.setValue("1", forHTTPHeaderField: "Depth")
         request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#.utf8)
-        let (bytes, response) = try await send(request)
-        guard response.statusCode == 207 else { bytes.task.cancel(); throw NetworkProblem.listing }
-        let body = try await collect(bytes, limit: 2_097_152)
+        let (body, _) = try await send(request, limit: 2_097_152)
         return try DAVListing(base: url).parse(body)
     }
 
-    private func send(_ request: URLRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+    private func send(_ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
         var request = request
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let (bytes, result) = try await web.bytes(for: request)
-        guard let response = result as? HTTPURLResponse else { bytes.task.cancel(); throw NetworkProblem.response }
-        switch response.statusCode {
-        case 300..<400: bytes.task.cancel(); throw NetworkProblem.redirect
-        case 401, 403: bytes.task.cancel(); throw NetworkProblem.permission
-        case 412: bytes.task.cancel(); throw NetworkProblem.changed
-        default: return (bytes, response)
-        }
-    }
-
-    private func collect(_ bytes: URLSession.AsyncBytes, limit: Int) async throws -> Data {
-        defer { bytes.task.cancel() }
-        var data = Data()
-        data.reserveCapacity(min(262144, limit))
-        for try await byte in bytes {
-            guard data.count < limit else { throw NetworkProblem.response }
-            data.append(byte)
-        }
-        return data
+        return try await receiver.receive(web.dataTask(with: request), limit: limit)
     }
 
     func open(_ url: URL) async throws -> NetworkStream {
@@ -150,15 +210,10 @@ final class NetworkConnection {
         var request = URLRequest(url: url)
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         request.setValue(revision, forHTTPHeaderField: "If-Match")
-        let (bytes, response) = try await send(request)
-        guard response.statusCode == 206 else { bytes.task.cancel(); throw NetworkProblem.unsupported }
+        let (data, response) = try await send(request, limit: range.count)
         let tag = response.value(forHTTPHeaderField: "ETag")
-        if let revision, let tag, revision != tag { bytes.task.cancel(); throw NetworkProblem.changed }
-        let total: Int64
-        do {
-            total = try NetworkPolicy.total(response.value(forHTTPHeaderField: "Content-Range"), expected: range)
-        } catch { bytes.task.cancel(); throw error }
-        let data = try await collect(bytes, limit: range.count)
+        if let revision, let tag, revision != tag { throw NetworkProblem.changed }
+        let total = try NetworkPolicy.total(response.value(forHTTPHeaderField: "Content-Range"), expected: range)
         guard data.count == range.count else { throw NetworkProblem.response }
         return (data, total, tag?.hasPrefix("\"") == true ? tag : nil)
     }
@@ -173,7 +228,26 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     let source: URL
     private let revision: String?
     private var jobs = [ObjectIdentifier: Task<Void, Never>]()
-    private var recent: (range: Range<Int64>, bytes: Data)?
+    private var recent = [(range: Range<Int64>, bytes: Data)]()
+    private var blockLimit = 2
+    private static let block: Int64 = 262144
+
+    @MainActor func enablePlaybackCache() { blockLimit = 32 }
+
+    // Align playback reads so a nearby seek can reuse an earlier block.
+    // Probes and artwork continue to request only the bytes they need.
+    @MainActor private func chunk(_ range: Range<Int64>) async throws -> Data {
+        guard blockLimit > 2, range.count > 4096 else { return try await read(range) }
+        let base = range.lowerBound - range.lowerBound % Self.block
+        let end = base + min(length - base, Self.block)
+        let data = try await read(base..<end)
+        if range.lowerBound == base && range.upperBound == end { return data }
+        return data.subdata(in: Int(range.lowerBound - base)..<Int(range.upperBound - base))
+    }
+
+    private func boundary(_ start: Int64, _ end: Int64) -> Int64 {
+        start + min(end - start, Self.block - start % Self.block)
+    }
 
     fileprivate init(connection: NetworkConnection, url: URL, length: Int64, revision: String?) {
         self.connection = connection
@@ -202,16 +276,20 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     @MainActor func read(_ range: Range<Int64>) async throws -> Data {
         guard range.lowerBound >= 0, !range.isEmpty, range.upperBound <= length else { throw NetworkProblem.response }
         try Task.checkCancellation()
-        if let recent, recent.range.lowerBound <= range.lowerBound, recent.range.upperBound >= range.upperBound {
-            let start = Int(range.lowerBound - recent.range.lowerBound)
-            return recent.bytes.subdata(in: start..<(start + range.count))
+        if let index = recent.lastIndex(where: { $0.range.lowerBound <= range.lowerBound && $0.range.upperBound >= range.upperBound }) {
+            let hit = recent.remove(at: index)
+            recent.append(hit)
+            if hit.range == range { return hit.bytes }
+            let start = Int(range.lowerBound - hit.range.lowerBound)
+            return hit.bytes.subdata(in: start..<(start + range.count))
         }
         for attempt in 0...2 {
             do {
                 let (data, size, _) = try await connection.fetch(source, range: range, revision: revision)
                 try Task.checkCancellation()
                 guard size == 0 || size == length else { throw NetworkProblem.changed }
-                recent = (range, data)
+                if recent.count == blockLimit { recent.removeFirst() }
+                recent.append((range, data))
                 return data
             } catch let error as URLError where attempt < 2 &&
                 [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains(error.code) {
@@ -239,12 +317,29 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
                         min(self.length, data.requestedOffset + Int64(data.requestedLength))
                     while offset < end {
                         try Task.checkCancellation()
-                        let next = offset + min(end - offset, 262144)
-                        let chunk = try await self.read(offset..<next)
-                        try Task.checkCancellation()
-                        guard !request.isCancelled else { return }
-                        data.respond(with: chunk)
-                        offset = next
+                        let next = self.boundary(offset, end)
+                        let following = self.boundary(next, end)
+                        let firstRange = offset..<next
+                        // Keep one more requested block in flight while delivering
+                        // the first, with structured cancellation on seek.
+                        if self.blockLimit > 2 && next < following {
+                            async let ahead = self.chunk(next..<following)
+                            let bytes = try await self.chunk(firstRange)
+                            try Task.checkCancellation()
+                            guard !request.isCancelled else { return }
+                            data.respond(with: bytes)
+                            let second = try await ahead
+                            try Task.checkCancellation()
+                            guard !request.isCancelled else { return }
+                            data.respond(with: second)
+                            offset = following
+                        } else {
+                            let bytes = try await self.chunk(firstRange)
+                            try Task.checkCancellation()
+                            guard !request.isCancelled else { return }
+                            data.respond(with: bytes)
+                            offset = next
+                        }
                     }
                 }
                 if !request.isCancelled { request.finishLoading() }
@@ -262,6 +357,7 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     func cancel() {
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
-        recent = nil
+        recent.removeAll()
+        blockLimit = 2
     }
 }

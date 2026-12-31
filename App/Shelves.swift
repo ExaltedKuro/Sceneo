@@ -230,7 +230,13 @@ actor Stills {
                     cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
                     return image
                 }
-                if active.count < 3 { break }
+                if active.count < 3 {
+                    if stream != nil { break }
+                    let busy = await FullPlayback.isBusy
+                    if !busy && active.count < 3 && !active.contains(key) { break }
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
             }
             try? await Task.sleep(for: .milliseconds(90))
         }

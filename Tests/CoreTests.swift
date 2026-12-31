@@ -16,6 +16,16 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(GridPosition.current([0: tile(0)], height: 600, count: 0))
     }
 
+    func testRapidSkipsUsePendingPosition() {
+        let first = PlaybackPolicy.jump(current: 10, pending: nil, by: 15, duration: 60)
+        let second = PlaybackPolicy.jump(current: 10.1, pending: first, by: 15, duration: 60)
+        XCTAssertEqual(second, 40)
+        XCTAssertEqual(PlaybackPolicy.jump(current: .nan, pending: second, by: -15, duration: 60), 25)
+        XCTAssertEqual(PlaybackPolicy.jump(current: 1, pending: nil, by: -15, duration: 60), 0)
+        XCTAssertEqual(PlaybackPolicy.jump(current: 50, pending: nil, by: 15, duration: 60), 60)
+        XCTAssertNil(PlaybackPolicy.jump(current: .nan, pending: nil, by: 15, duration: 60))
+    }
+
     func testPlaybackBounds() {
         XCTAssertEqual(PlaybackPolicy.resume(7.5, duration: 10), 7.5)
         for value in [Double.nan, .infinity, -1, 10, 100] {

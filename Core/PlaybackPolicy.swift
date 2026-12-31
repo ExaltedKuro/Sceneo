@@ -8,6 +8,10 @@ enum PlaybackPolicy {
         return 0
     }
 
+    static func jump(current: Double, pending: Double?, by delta: Double, duration: Double) -> Double? {
+        target((pending ?? current) + delta, duration: duration)
+    }
+
     static func resume(_ saved: Double, duration: Double) -> Double {
         guard saved.isFinite, saved > 0, duration.isFinite, saved < duration else { return 0 }
         return saved
