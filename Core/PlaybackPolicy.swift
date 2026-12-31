@@ -49,3 +49,38 @@ enum GridPosition {
         return partial < count ? partial : nil
     }
 }
+
+struct VideoTiming {
+    let duration: Double?
+    let position: Double
+
+    init(duration: Double?, position: Double) {
+        if let duration, duration.isFinite, duration > 0 {
+            self.duration = duration
+            self.position = PlaybackPolicy.resume(position, duration: duration)
+        } else {
+            self.duration = nil
+            self.position = position.isFinite && position > 0 ? position : 0
+        }
+    }
+
+    var fraction: Double? { duration.map { position / $0 } }
+    var remaining: Double? { duration.map { $0 - position } }
+
+    static func label(_ interval: Double) -> String {
+        guard interval.isFinite, interval > 0, interval < Double(Int.max) else { return "0 sec" }
+        let total = Int(ceil(interval))
+        let hours = total / 3600, minutes = (total / 60) % 60, seconds = total % 60
+        if hours > 0 { return "\(hours) hr" + (minutes == 0 ? "" : " \(minutes) min") }
+        if minutes > 0 { return "\(minutes) min" + (seconds == 0 ? "" : " \(seconds) sec") }
+        return "\(seconds) sec"
+    }
+
+    var buttonDetail: String? {
+        if position > 0 {
+            if let remaining { return Self.label(remaining) + " left" }
+            return "at " + Self.label(position)
+        }
+        return duration.map(Self.label)
+    }
+}

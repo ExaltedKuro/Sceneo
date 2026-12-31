@@ -209,15 +209,10 @@ struct NetworkBrowser: View {
             }
             .interactiveDismissDisabled(operation != nil)
             .fullScreenCover(item: $active) { selection in
-                if share != nil {
-                    NavigationStack {
-                        Details(id: selection.id, stream: selection.stream)
-                            .toolbar { Button("Done") { active = nil } }
-                    }.environmentObject(selection.library)
-                } else {
-                    FullPlayer(movie: selection.movie, url: selection.stream.playbackURL, stream: selection.stream)
-                        .environmentObject(selection.library)
-                }
+                NavigationStack {
+                    Details(id: selection.id, stream: selection.stream, temporary: share == nil)
+                        .toolbar { Button("Done") { active = nil } }
+                }.environmentObject(selection.library)
             }
         }
         .preferredColorScheme(.dark)

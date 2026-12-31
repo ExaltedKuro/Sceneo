@@ -191,6 +191,18 @@ import Foundation
             library.update { try $0.queue(saved.id) }
             guard let pick = try db.savedTitles().first(where: { $0.id == saved.id }), pick.favorite, pick.queued else { return }
             await capture("Home")
+            stage = "preview details"
+            guard let duration = await PreviewMedia(copy, stream: nil).runtime(), abs(duration - 12) < 0.25 else { return }
+            if ProcessInfo.processInfo.environment["SCENEO_UI_CHECK"] == "1" {
+                let store = UserDefaults.standard
+                let originalSetting = store.object(forKey: "automatic")
+                store.set(false, forKey: "automatic")
+                library.sampleDetails = pick
+                await capture("Details")
+                library.sampleDetails = nil
+                try await Task.sleep(for: .milliseconds(500))
+                store.set(originalSetting, forKey: "automatic")
+            }
             stage = "resume at checkpoint"
             await full.open(saved, url: copy, library: library, language: "en")
             guard full.ready, abs(full.player.currentTime().seconds - 4) < 0.5 else { return }

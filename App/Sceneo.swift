@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
     @Published var movies = [Movie]()
     @Published var error: String?
     @Published var importing = false
+    #if SCENEO_SMOKE && targetEnvironment(simulator)
+    @Published var sampleDetails: Movie?
+    #endif
     private(set) var catalog: Catalog?
     private let folder = URL.applicationSupportDirectory.appending(path: "Sceneo")
 
@@ -311,6 +314,11 @@ struct Root: View {
             for old in previous where !current.contains(old) { index.remove(old.id) }
         }
         .onAppear { WatchHistory.shared.migrate(library, shares: shares.items) }
+        #if SCENEO_SMOKE && targetEnvironment(simulator)
+        .sheet(item: $library.sampleDetails) { movie in
+            NavigationStack { Details(id: movie.id) }
+        }
+        #endif
         .sheet(isPresented: $network) { NetworkBrowser(onFolder: selectFolder) }
         .sheet(isPresented: $addingSMB) { NetworkBrowser(source: .smb, onFolder: selectFolder) }
         .sheet(item: $replay) { video in
@@ -420,6 +428,7 @@ struct Root: View {
 struct Details: View {
     let id: String
     var stream: NetworkStream? = nil
+    var temporary = false
     @State private var token = UUID()
     @State private var playing = false
     @Environment(\.dismiss) var dismiss
@@ -437,9 +446,9 @@ struct Details: View {
     @EnvironmentObject private var shares: SharedFolders
     @State private var still: CGImage?
 
-    private func start(_ movie: Movie, _ url: URL, refresh: Bool = false) {
-        preview.start(url, token: token, title: movie.title, catalog: library.catalog,
-                      stream: stream, refresh: refresh)
+    private func start(_ movie: Movie, _ url: URL, refresh: Bool = false, media: PreviewMedia? = nil) {
+        preview.start(url, token: token, title: movie.title, catalog: temporary ? nil : library.catalog,
+                      stream: stream, refresh: refresh, media: media)
     }
 
     private func stage(_ movie: Movie, _ url: URL) -> some View {
@@ -504,6 +513,46 @@ struct Details: View {
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    @State private var runtime: Double?
+    @State private var measuring = true
+
+    private func playbackAction(_ movie: Movie) -> some View {
+        let timing = VideoTiming(duration: runtime, position: movie.position)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                if let duration = timing.duration {
+                    Label(VideoTiming.label(duration), systemImage: "clock")
+                        .accessibilityLabel("Runtime \(VideoTiming.label(duration))")
+                } else if measuring {
+                    ProgressView().controlSize(.small)
+                    Text("Reading duration…")
+                } else {
+                    Label("Duration unavailable", systemImage: "clock")
+                }
+                Spacer()
+                if timing.position > 0 {
+                    Text("Paused at \(Duration.seconds(timing.position).formatted(.time(pattern: .hourMinuteSecond)))")
+                        .monospacedDigit()
+                }
+            }.font(.subheadline).foregroundStyle(Cinema.silver)
+            if timing.position > 0, let fraction = timing.fraction {
+                ProgressView(value: fraction).tint(Cinema.gold).accessibilityLabel("Playback progress")
+            }
+            Button {
+                preview.stop()
+                playing = true
+            } label: {
+                HStack(spacing: 10) {
+                    Label(timing.position > 0 ? "Resume" : "Play", systemImage: "play.fill")
+                    if let detail = timing.buttonDetail {
+                        Text("·").accessibilityHidden(true)
+                        Text(detail).font(.subheadline.weight(.semibold)).monospacedDigit()
+                    }
+                }.frame(maxWidth: .infinity)
+            }.buttonStyle(CinemaButton())
+        }
+    }
+
     private func options(_ movie: Movie) -> some View {
         HStack(alignment: .top, spacing: 8) {
             action("Watchlist", movie.queued ? "bookmark.fill" : "bookmark", selected: movie.queued) {
@@ -545,7 +594,7 @@ struct Details: View {
                         Text(preview.message).font(.footnote).foregroundStyle(Cinema.silver)
                     }
                     HStack {
-                        Label(stream == nil ? "On device" : (stream?.root.lastPathComponent ?? "SMB"),
+                        Label(stream == nil ? "On device" : (temporary ? "Network stream" : (stream?.root.lastPathComponent ?? "SMB")),
                               systemImage: stream == nil ? "internaldrive" : "network")
                         if movie.watched { Label("Watched", systemImage: "checkmark.circle.fill") }
                     }.font(.caption.bold()).foregroundStyle(Cinema.gold)
@@ -554,19 +603,8 @@ struct Details: View {
                         Text([movie.collection, movie.tags].filter { !$0.isEmpty }.joined(separator: "  ·  "))
                             .font(.subheadline).foregroundStyle(Cinema.silver)
                     }
-                    Button {
-                        preview.stop()
-                        playing = true
-                    } label: {
-                        HStack {
-                            Label(movie.position > 0 ? "Resume" : "Play", systemImage: "play.fill")
-                            if movie.position > 0 {
-                                Text(Duration.seconds(movie.position).formatted(.time(pattern: .hourMinuteSecond)))
-                                    .font(.callout.monospacedDigit())
-                            }
-                        }.frame(maxWidth: .infinity)
-                    }.buttonStyle(CinemaButton())
-                    options(movie)
+                    playbackAction(movie)
+                    if !temporary { options(movie) }
                     if stream == nil {
                         Menu {
                             Button(movie.watched ? "Mark unwatched" : "Mark watched and clear progress") {
@@ -590,8 +628,16 @@ struct Details: View {
             }
             .background { NightBackdrop() }
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear {
-                if !opened && automatic && phase == .active { start(movie, url) }
+            .task(id: id) {
+                guard !opened else { return }
+                let source = PreviewMedia(url, stream: stream)
+                let duration = await source.runtime()
+                guard !Task.isCancelled else { source.remote?.cancel(); return }
+                runtime = duration
+                measuring = false
+                if automatic && phase == .active && !playing && preview.owner != token {
+                    start(movie, url, media: source)
+                } else { source.remote?.cancel() }
                 opened = true
             }
             .onChange(of: phase) { _, value in if value != .active { preview.stop(token) } }

@@ -1,6 +1,23 @@
 import SwiftUI
 import AVKit
 
+// Metadata and the first preview share the same range loader and AVURLAsset.
+struct PreviewMedia {
+    let remote: NetworkStream?
+    let asset: AVURLAsset
+
+    init(_ url: URL, stream: NetworkStream?) {
+        let source = stream?.previewStream()
+        remote = source
+        asset = source?.asset() ?? AVURLAsset(url: url)
+    }
+
+    func runtime() async -> Double? {
+        guard let seconds = try? await asset.load(.duration).seconds, seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }
+}
+
 enum Analyzer {
     static func best(in asset: AVURLAsset, remote: Bool, limit: Double, mode: Int) async throws -> PreviewSegment? {
         let duration = try await asset.load(.duration)
@@ -73,15 +90,16 @@ enum Analyzer {
         message = ""
     }
 
-    func start(_ url: URL, token: UUID, title: String, catalog: Catalog?, stream: NetworkStream? = nil, refresh: Bool = false) {
+    func start(_ url: URL, token: UUID, title: String, catalog: Catalog?, stream: NetworkStream? = nil, refresh: Bool = false, media: PreviewMedia? = nil) {
         stop()
         owner = token
         message = "Selecting a scene…"
         selecting = true
-        let remote = stream?.previewStream()
+        let source = media ?? PreviewMedia(url, stream: stream)
+        let remote = source.remote
         network = remote
         analysis = Task { [weak self] in
-            let asset = remote?.asset() ?? AVURLAsset(url: url)
+            let asset = source.asset
             let id = remote?.mediaID ?? url.lastPathComponent
             let defaults = UserDefaults.standard
             let profile = AnalysisProfile(rawValue: defaults.string(forKey: "profile") ?? "") ?? .automatic

@@ -26,6 +26,17 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(PlaybackPolicy.jump(current: .nan, pending: nil, by: 15, duration: 60))
     }
 
+    func testVideoTiming() {
+        let paused = VideoTiming(duration: 7200, position: 2700)
+        XCTAssertEqual(paused.buttonDetail, "1 hr 15 min left")
+        XCTAssertEqual(paused.fraction, 0.375)
+        XCTAssertEqual(VideoTiming(duration: 7200, position: 0).buttonDetail, "2 hr")
+        XCTAssertEqual(VideoTiming(duration: 12, position: 4.2).buttonDetail, "8 sec left")
+        XCTAssertEqual(VideoTiming(duration: 600, position: 600).position, 0)
+        XCTAssertEqual(VideoTiming(duration: .nan, position: 65).buttonDetail, "at 1 min 5 sec")
+        XCTAssertNil(VideoTiming(duration: nil, position: 0).buttonDetail)
+    }
+
     func testPlaybackBounds() {
         XCTAssertEqual(PlaybackPolicy.resume(7.5, duration: 10), 7.5)
         for value in [Double.nan, .infinity, -1, 10, 100] {

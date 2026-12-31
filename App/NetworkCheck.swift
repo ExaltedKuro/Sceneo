@@ -110,6 +110,9 @@ import AVFoundation
                           try await stream.read(130..<259) == reference.subdata(in: 130..<259),
                           try await stream.read((stream.length - 32)..<stream.length) == reference.suffix(32)
                     else { errors.append(stage); continue }
+                    stage = name + " runtime"
+                    let media = PreviewMedia(stream.playbackURL, stream: stream)
+                    guard let duration = await media.runtime(), abs(duration - 12) < 0.25 else { errors.append(stage); continue }
                     stage = name + " playback"
                     let memory = Library(memory: saved == nil, share: saved)
                     let movie = try memory.networkMovie(id: stream.mediaID, title: stream.title)
@@ -139,7 +142,7 @@ import AVFoundation
                         let preview = Preview()
                         defer { preview.stop() }
                         preview.start(stream.playbackURL, token: UUID(), title: stream.title,
-                                      catalog: memory.catalog, stream: stream)
+                                      catalog: memory.catalog, stream: stream, media: media)
                         for _ in 0..<100 {
                             if (preview.player?.currentTime().seconds ?? 0) > 0.15 { break }
                             try await Task.sleep(for: .milliseconds(100))
