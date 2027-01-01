@@ -1,5 +1,6 @@
 import SwiftUI
 import CryptoKit
+import BackgroundTasks
 
 struct IndexedPath: Codable, Identifiable, Equatable {
     let source: UUID
@@ -106,7 +107,8 @@ struct PreviewBatchButton: View {
                 Button {
                     if index.running { index.cancel() }
                     index.scan(shares, local: library.movies.map { library.url($0) }, artwork: true,
-                               extraServer: extraServer, drive: drive, session: session, temporaryFiles: temporaryFiles)
+                               extraServer: extraServer, drive: drive, session: session, temporaryFiles: temporaryFiles,
+                               userInitiated: true)
                 } label: {
                     Label("Prepare all previews", systemImage: "photo.stack.fill")
                         .font(.subheadline.bold()).foregroundStyle(Cinema.lilac).frame(minHeight: 40)
@@ -118,6 +120,79 @@ struct PreviewBatchButton: View {
             .padding(.horizontal, 14).frame(minHeight: 42)
             .background(Cinema.panel, in: RoundedRectangle(cornerRadius: 14))
             .padding(.horizontal, 16).padding(.vertical, 4)
+    }
+}
+
+// A manual scan can request extended processing on iOS 26. Automatic refreshes
+// only use the finite UIKit allowance. Neither mechanism keeps the app alive indefinitely.
+@MainActor final class PreviewExecution {
+    private var allowance: UIBackgroundTaskIdentifier = .invalid
+    private var requestID: String?
+    private var continued: BGTask?
+    private var completed = 0
+
+    func start(manual: Bool, expire: @escaping @MainActor () -> Void,
+               stop: @escaping @MainActor () -> Void) {
+        allowance = UIApplication.shared.beginBackgroundTask(withName: "Sceneo previews") {
+            Task { @MainActor in
+                if self.allowance != .invalid { expire() }
+            }
+        }
+        guard manual, #available(iOS 26.0, *), let bundle = Bundle.main.bundleIdentifier else { return }
+        let id = bundle + ".previews." + UUID().uuidString
+        let scheduler = BGTaskScheduler.shared
+        guard scheduler.register(forTaskWithIdentifier: id, using: .main, launchHandler: { [weak self] task in
+            Task { @MainActor in
+                guard let self, self.requestID == id, let work = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self.continued = work
+                work.expirationHandler = {
+                    Task { @MainActor in
+                        if self.requestID == id { stop() }
+                    }
+                }
+                self.report(self.completed)
+                self.endAllowance()
+            }
+        }) else { return }
+        let request = BGContinuedProcessingTaskRequest(identifier: id, title: "Preparing previews",
+                                                       subtitle: "Checking libraries")
+        request.strategy = .fail
+        requestID = id
+        do { try scheduler.submit(request) } catch { requestID = nil }
+    }
+
+    func report(_ count: Int) {
+        completed = count
+        if #available(iOS 26.0, *), let work = continued as? BGContinuedProcessingTask {
+            // Recursive walks have no final total until the last folder.
+            work.progress.totalUnitCount = Int64(count + 1)
+            work.progress.completedUnitCount = Int64(count)
+            work.updateTitle("Preparing previews", subtitle: "\(count) videos checked")
+        }
+    }
+
+    private func endAllowance() {
+        if allowance != .invalid {
+            UIApplication.shared.endBackgroundTask(allowance)
+            allowance = .invalid
+        }
+    }
+
+    func finish(success: Bool) {
+        if let requestID, continued == nil {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: requestID)
+        }
+        requestID = nil
+        if #available(iOS 26.0, *), let work = continued as? BGContinuedProcessingTask, success {
+            work.progress.completedUnitCount = work.progress.totalUnitCount
+        }
+        continued?.expirationHandler = nil
+        continued?.setTaskCompleted(success: success)
+        continued = nil
+        endAllowance()
     }
 }
 
@@ -135,18 +210,39 @@ struct PreviewBatchButton: View {
         }
     }
 
-    static func filePreview(_ row: IndexedPath, access: CloudAccess) async -> Bool {
-        if await Stills.shared.savedPoster(row) { return true }
-        guard let url = try? row.url(in: access.root), !Task.isCancelled,
-              await Task.detached(priority: .utility, operation: { access.resident(url) }).value else { return false }
-        defer { withExtendedLifetime(access) {} }
-        return await Stills.shared.frame(url, cloud: row, bulk: true) != nil
+    private var execution: PreviewExecution?
+    private var resumeScan: (() -> Void)?
+    private var pendingSMB = Set<UUID>()
+    private var configuredIDs: Set<UUID>?
+    private(set) var lastCounts = Stills.Counts()
+
+    func foreground(_ shares: SharedFolders, refresh: Bool) {
+        if let resumeScan {
+            self.resumeScan = nil
+            resumeScan()
+        } else if refresh && !running {
+            refreshSMB(shares, ids: Set(shares.items.filter { $0.kind == .smb }.map(\.id)))
+        }
     }
 
-    private func prepareDrive(_ drive: any AccountDrive, id: UUID, token: UUID) async -> (Int, Int, Int) {
+    func refreshSMB(_ shares: SharedFolders, ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        if running || resumeScan != nil { pendingSMB.formUnion(ids); return }
+        scan(shares, automaticSMB: true, only: ids)
+    }
+
+    static func filePreview(_ row: IndexedPath, access: CloudAccess) async -> Stills.Counts {
+        if await Stills.shared.savedPoster(row) { return .init(cached: 1) }
+        guard let url = try? row.url(in: access.root), !Task.isCancelled,
+              await Task.detached(priority: .utility, operation: { access.resident(url) }).value else { return .init(missing: 1) }
+        defer { withExtendedLifetime(access) {} }
+        return await Stills.shared.frame(url, cloud: row, bulk: true) != nil ? .init(generated: 1) : .init(failed: 1)
+    }
+
+    private func prepareDrive(_ drive: any AccountDrive, id: UUID, token: UUID) async -> (Stills.Counts, Int) {
         var pending: [String?] = [nil]
         var seen = Set<String>()
-        var total = 0, ready = 0, failed = 0
+        var counts = Stills.Counts(), failed = 0
         while !pending.isEmpty && !Task.isCancelled {
             let parent = pending.removeLast()
             do {
@@ -156,20 +252,21 @@ struct PreviewBatchButton: View {
                     try Task.checkCancellation()
                     if file.folder { pending.append(file.id); continue }
                     guard file.bytes > 0, NetworkBrowser.isVideo(file.url) else { continue }
-                    total += 1
                     let row = file.poster(id)
-                    if await Stills.shared.savedPoster(row) { ready += 1; continue }
+                    if await Stills.shared.savedPoster(row) { counts.cached += 1; continue }
                     let stream = NetworkStream(url: file.url, length: file.bytes, revision: nil) { range in
                         try await drive.read(file, range)
                     }
-                    if await Stills.shared.frame(file.url, stream: stream, cloud: row, bulk: true) != nil { ready += 1 }
+                    if await Stills.shared.frame(file.url, stream: stream, cloud: row, bulk: true) != nil { counts.generated += 1 }
+                    else { counts.failed += 1 }
                     guard generation == token else { break }
-                    status = "\(ready) drive previews ready"
-                    if total.isMultiple(of: 12) { previewRevision += 1 }
+                    status = counts.summary
+                    execution?.report(counts.total)
+                    if counts.total.isMultiple(of: 12) { previewRevision += 1 }
                 }
             } catch { failed += 1 }
         }
-        return (ready, total, failed)
+        return (counts, failed)
     }
 
 
@@ -202,12 +299,13 @@ struct PreviewBatchButton: View {
         imports = Dictionary(uniqueKeysWithValues: saved.map { ($0.title, $0.discovered) })
     }
 
-    func configure(_ shares: SharedFolders, links: [CloudLink], automatic: Bool) async {
+    func configure(_ shares: SharedFolders, links: [CloudLink], automatic: Bool, previews: Bool = false) async {
+        let ids = Set(shares.items.map(\.id) + links.map(\.id))
+        if configuredIDs == ids && (running || resumeScan != nil) { return }
         cancel()
         cloudFailures = []
         unavailable = []
         cloud = links
-        let ids = Set(shares.items.map(\.id) + links.map(\.id))
         for id in rows.keys.filter({ !ids.contains($0) }) { remove(id) }
         for id in ids where rows[id] == nil {
             let cached = await IndexDisk.shared.load(id)
@@ -221,7 +319,8 @@ struct PreviewBatchButton: View {
             }
         }
         status = ""
-        if automatic { scan(shares, refresh: true) }
+        configuredIDs = ids
+        if automatic { scan(shares, refresh: true, automaticSMB: previews) }
     }
 
     static func cloudRows(_ link: CloudLink) async throws -> [IndexedPath] {
@@ -261,6 +360,10 @@ struct PreviewBatchButton: View {
     }
 
     func cancel() {
+        resumeScan = nil
+        pendingSMB.removeAll()
+        execution?.finish(success: false)
+        execution = nil
         generation = UUID()
         job?.cancel()
         job = nil
@@ -273,7 +376,7 @@ struct PreviewBatchButton: View {
     }
 
     func remove(_ id: UUID) {
-        if running { cancel() }
+        if running || resumeScan != nil { cancel() }
         retained[id] = nil
         rows[id] = nil
         Task { await IndexDisk.shared.remove(id) }
@@ -307,55 +410,85 @@ struct PreviewBatchButton: View {
 
     func scan(_ shares: SharedFolders, local: [URL] = [], artwork: Bool = false, refresh: Bool = false,
               extraServer: NetworkConnection? = nil, drive: (any AccountDrive)? = nil, session: UUID? = nil,
-              temporaryFiles: CloudAccess? = nil) {
+              temporaryFiles: CloudAccess? = nil, automaticSMB: Bool = false, only: Set<UUID>? = nil,
+              userInitiated: Bool = false) {
         guard !running else { return }
-        let targets = shares.items.filter { refresh || artwork || !indexed.contains($0.id) }
-        let locations = cloud.filter { refresh || artwork || !indexed.contains($0.id) }
+        let targets = shares.items.filter { only?.contains($0.id) ?? (refresh || artwork || !indexed.contains($0.id)) }
+        let locations = only == nil ? cloud.filter { refresh || artwork || !indexed.contains($0.id) } : []
         guard !targets.isEmpty || !locations.isEmpty || artwork else { return }
+        resumeScan = nil
         running = true
         preparing = artwork
         directSession = session
         showPreviewResult = false
         status = artwork ? "Preparing thumbnails…" : "Searching folders…"
-        unavailable = []
-        cloudFailures = []
+        if let only { unavailable.removeAll { only.contains($0.id) } }
+        else { unavailable = []; cloudFailures = [] }
         let token = UUID()
         generation = token
-        job = Task {
-            var prepared = 0
-            var videos = 0
+        if artwork || automaticSMB && targets.contains(where: { $0.kind == .smb }) {
+            let lease = PreviewExecution()
+            execution = lease
+            lease.start(manual: artwork && userInitiated, expire: { [weak self] in
+                guard let self, self.generation == token else { return }
+                let queued = self.pendingSMB
+                self.cancel()
+                self.pendingSMB = queued
+                self.status = "Paused until Sceneo reopens"
+                self.resumeScan = { [weak self] in
+                    self?.scan(shares, local: local, artwork: artwork, refresh: refresh,
+                               extraServer: extraServer, drive: drive, session: session, temporaryFiles: temporaryFiles,
+                               automaticSMB: automaticSMB, only: only)
+                }
+            }, stop: { [weak self] in
+                if self?.generation == token { self?.cancel() }
+            })
+        }
+        job = Task(priority: .utility) {
+            var counts = Stills.Counts()
+            var batches = [(NetworkConnection, [NetworkEntry])]()
+            @MainActor func prepare(_ entries: [NetworkEntry], _ server: NetworkConnection?) async {
+                let before = counts
+                let result = await Stills.shared.prepare(entries, using: server) { partial in
+                    guard self.generation == token else { return }
+                    var current = before
+                    current.add(partial)
+                    self.execution?.report(current.total)
+                    if artwork { self.status = current.summary }
+                }
+                guard self.generation == token else { return }
+                counts.add(result)
+                self.execution?.report(counts.total)
+                if artwork { self.status = counts.summary }
+            }
             var failures = 0
             if artwork {
-                videos = local.count
-                prepared = await Stills.shared.prepare(local.map { NetworkEntry(url: $0, folder: false) }, using: nil)
+                await prepare(local.map { NetworkEntry(url: $0, folder: false) }, nil)
             }
             if artwork, let drive, let session {
                 let result = await prepareDrive(drive, id: session, token: token)
                 guard generation == token else { return }
-                prepared += result.0
-                videos += result.1
-                failures += result.2
+                counts.add(result.0)
+                failures += result.1
             }
             if artwork, let temporaryFiles, let session {
                 do {
                     let paths = try await Self.fileRows(temporaryFiles, id: session, folder: true)
                     for row in paths where !row.folder {
                         try Task.checkCancellation()
-                        videos += 1
-                        if await Self.filePreview(row, access: temporaryFiles) { prepared += 1 }
+                        counts.add(await Self.filePreview(row, access: temporaryFiles))
                         guard generation == token else { return }
-                        if videos.isMultiple(of: 12) {
+                        if counts.total.isMultiple(of: 12) {
                             previewRevision += 1
-                            status = "\(prepared) previews ready"
+                            status = counts.summary
+                            execution?.report(counts.total)
                         }
                     }
                 } catch { failures += 1 }
             }
             if artwork, let extraServer {
                 let misses = await Self.walk(extraServer, from: extraServer.root) { rows in
-                    videos += rows.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }.count
-                    prepared += await Stills.shared.prepare(rows, using: extraServer)
-                    if self.generation == token { self.status = "\(prepared) previews ready" }
+                    await prepare(rows, extraServer)
                 }
                 failures += misses
             }
@@ -378,13 +511,12 @@ struct PreviewBatchButton: View {
                         guard self.generation == token else { return }
                         let media = rows.filter { $0.folder || NetworkBrowser.isVideo($0.url) }
                         batch.append(contentsOf: media.map { LibraryHit(share: folder, entry: $0) })
-                        if artwork {
-                            videos += media.filter { !$0.folder }.count
-                            prepared += await Stills.shared.prepare(media, using: server)
-                            if self.generation == token { self.status = "\(prepared) thumbnails ready" }
-                        }
+                        if artwork { await prepare(media, server) }
                     }
                     guard generation == token else { return }
+                    if automaticSMB && folder.kind == .smb {
+                        batches.append((server, batch.map(\.entry)))
+                    }
                     if errors == 0 {
                         let paths = batch.map { hit in
                             IndexedPath(source: folder.id,
@@ -422,12 +554,12 @@ struct PreviewBatchButton: View {
                         let (grant, _) = try await Task.detached { try CloudAccess.restore(link) }.value
                         for row in snapshot where !row.folder {
                             try Task.checkCancellation()
-                            videos += 1
-                            if await Self.filePreview(row, access: grant) { prepared += 1 }
+                            counts.add(await Self.filePreview(row, access: grant))
                             guard generation == token else { return }
-                            if videos.isMultiple(of: 12) {
+                            if counts.total.isMultiple(of: 12) {
                                 previewRevision += 1
-                                status = "\(prepared) previews ready"
+                                status = counts.summary
+                                execution?.report(counts.total)
                             }
                         }
                     }
@@ -439,14 +571,26 @@ struct PreviewBatchButton: View {
                 }
             }
             guard generation == token else { return }
-            status = artwork ? "\(prepared) of \(videos) thumbnails ready" : "\(rows.values.reduce(0) { $0 + $1.count }) remote items indexed"
+            // Publish search results before any automatic media reads.
+            for (server, entries) in batches {
+                status = "Checking SMB previews…"
+                await prepare(entries, server)
+                guard generation == token else { return }
+            }
+            lastCounts = counts
+            status = artwork || !batches.isEmpty ? counts.summary : "\(rows.values.reduce(0) { $0 + $1.count }) remote items indexed"
             if failures > 0 { status += " · \(failures) inaccessible locations" }
-            if artwork { previewRevision += 1 }
+            if artwork || counts.generated > 0 { previewRevision += 1 }
             showPreviewResult = artwork
             directSession = nil
             preparing = false
             running = false
             job = nil
+            execution?.finish(success: failures == 0 && counts.failed == 0)
+            execution = nil
+            let queued = pendingSMB
+            pendingSMB.removeAll()
+            refreshSMB(shares, ids: queued)
         }
     }
 }
@@ -785,13 +929,13 @@ struct ViewingSettings: View {
         }
         Section {
             Toggle("Refresh saved libraries on launch", isOn: $autoIndex)
-            Text("Refresh reads folder listings. Prepare all previews checks saved libraries, including Files videos already stored on the device.").font(.caption)
-            Toggle("Prepare whole folders on open", isOn: $automatic)
+            Toggle("Prepare previews automatically", isOn: $automatic)
+            Text("Sceneo checks opened folders and connected SMB libraries for missing previews. With launch refresh enabled, it also checks saved SMB libraries when you open or return to Sceneo.").font(.caption)
             if index.running {
                 Button("Stop scan") { index.cancel() }
             } else {
                 Button("Prepare all thumbnails") {
-                    index.scan(shares, local: library.movies.map { library.url($0) }, artwork: true)
+                    index.scan(shares, local: library.movies.map { library.url($0) }, artwork: true, userInitiated: true)
                 }
                 Button("Refresh search index") { index.scan(shares, refresh: true) }
                 Button("Clear library thumbnails", role: .destructive) { clearing = true }
@@ -799,7 +943,7 @@ struct ViewingSettings: View {
             if !index.status.isEmpty { Text(index.status).font(.footnote) }
             ForEach(index.unavailable) { folder in Text("Check access to \(folder.title)").font(.caption) }
         } header: { Text("Library and storage") } footer: {
-            Text("Keep Sceneo open while preparing previews. Network videos use data for frame extraction. Sceneo saves still images and skips cloud-only Files placeholders. For a temporary connection, start from that browser. History covers are stored separately.")
+            Text("Prepare all previews skips cached images and cloud-only Files videos. Network previews use data. Scans can continue while you switch apps, subject to iOS limits. Reopen Sceneo to resume a paused scan. For temporary connections, start from that browser. History covers are stored separately.")
         }
         .confirmationDialog("Remove saved library thumbnails?", isPresented: $clearing) {
             Button("Clear thumbnails", role: .destructive) { Task { await Stills.shared.clear() } }

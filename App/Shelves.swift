@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import CryptoKit
+import ImageIO
 
 struct WatchedVideo: Codable, Identifiable, Equatable {
     let id: UUID
@@ -424,31 +425,82 @@ actor Stills {
         try? FileManager.default.removeItem(at: location)
     }
 
+    // Probe the JPEG without decoding it or evicting visible images from NSCache.
+    private func saved(_ file: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+              CGImageSourceGetCount(source) == 1,
+              CGImageSourceCopyPropertiesAtIndex(source, 0, nil) != nil else { return false }
+        return CGImageSourceGetStatus(source) == .statusComplete
+    }
+
     func savedPoster(_ row: IndexedPath) -> Bool {
-        UIImage(contentsOfFile: row.artwork.path)?.cgImage != nil
+        saved(row.artwork)
+    }
+
+    private func previewKey(_ url: URL, scope: String, revision: String, mediaID: String? = nil) -> String {
+        let id = url.isFileURL ? url.lastPathComponent : url.absoluteString
+        return digest(scope + "\n" + (mediaID ?? (id + revision)))
     }
 
     func savedImage(_ entry: NetworkEntry, root: URL) -> CGImage? {
         let scope = root.absoluteString
-        let key = digest(scope + "\n" + entry.url.absoluteString + entry.revision)
+        let key = previewKey(entry.url, scope: scope, revision: entry.revision)
         let url = directory.appending(path: digest(scope)).appending(path: key + ".jpg")
         return UIImage(contentsOfFile: url.path)?.cgImage
     }
 
-    func prepare(_ entries: [NetworkEntry], using server: NetworkConnection?) async -> Int {
-        let videos = entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }
-        return await withTaskGroup(of: Int.self) { group in
-            var total = 0
-            for (i, video) in videos.enumerated() {
+    struct Counts {
+        var cached = 0
+        var generated = 0
+        var failed = 0
+        var missing = 0
+        var total: Int { cached + generated + failed + missing }
+        var summary: String {
+            var text = "\(cached) cached · \(generated) new"
+            if missing > 0 { text += " · \(missing) unavailable" }
+            if failed > 0 { text += " · \(failed) failed" }
+            return text
+        }
+        mutating func add(_ other: Counts) {
+            cached += other.cached
+            generated += other.generated
+            failed += other.failed
+            missing += other.missing
+        }
+    }
+
+    func prepare(_ entries: [NetworkEntry], using server: NetworkConnection?,
+                 progress: (@MainActor (Counts) -> Void)? = nil) async -> Counts {
+        let scope = server?.root.absoluteString ?? "local"
+        let location = directory.appending(path: digest(scope))
+        return await withTaskGroup(of: Bool.self) { group in
+            var counts = Counts()
+            var pending = 0
+            for video in entries where !video.folder && NetworkBrowser.isVideo(video.url) {
                 if Task.isCancelled { break }
-                if i >= 2 { total += await group.next() ?? 0 }
-                group.addTask(priority: .utility) {
-                    let image = await self.frame(video.url, connection: server, revision: video.revision, bulk: true)
-                    return image == nil ? 0 : 1
+                let key = previewKey(video.url, scope: scope, revision: video.revision)
+                let cached = saved(location.appending(path: key + ".jpg"))
+                if cached {
+                    counts.cached += 1
+                } else {
+                    group.addTask(priority: .utility) {
+                        await self.frame(video.url, connection: server, revision: video.revision, bulk: true) != nil
+                    }
+                    pending += 1
+                    if pending == 2 {
+                        if await group.next() == true { counts.generated += 1 } else { counts.failed += 1 }
+                        pending -= 1
+                    }
+                }
+                if counts.total.isMultiple(of: 32) || !cached {
+                    await progress?(counts)
+                    await Task.yield()
                 }
             }
-            for await count in group { total += count }
-            return total
+            for await success in group {
+                if success { counts.generated += 1 } else { counts.failed += 1 }
+            }
+            return counts
         }
     }
 
@@ -480,9 +532,7 @@ actor Stills {
                poster: Bool = false, revision: String = "", cloud: IndexedPath? = nil, bulk: Bool = false) async -> CGImage? {
         if poster { return UIImage(contentsOfFile: url.path)?.cgImage }
         let scope = connection?.root.absoluteString ?? stream?.root.absoluteString ?? "local"
-        let localID = url.isFileURL ? url.lastPathComponent : url.absoluteString
-        let variant = stream?.mediaID ?? (localID + revision)
-        let key = cloud?.artwork.lastPathComponent ?? digest(scope + "\n" + variant)
+        let key = cloud?.artwork.lastPathComponent ?? previewKey(url, scope: scope, revision: revision, mediaID: stream?.mediaID)
         let location = cloud?.artwork.deletingLastPathComponent() ?? directory.appending(path: digest(scope))
         let file = cloud?.artwork ?? location.appending(path: key + ".jpg")
         let epoch = generation

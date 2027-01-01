@@ -337,6 +337,9 @@ struct NetworkBrowser: View {
                 password = ""
                 if let share {
                     index.opened(share, server: server)
+                    if autoArtwork && share.kind == .smb {
+                        index.refreshSMB(shares, ids: [share.id])
+                    }
                     onFolder(share, stack)
                 }
                 if let target { try await open(server, target) }

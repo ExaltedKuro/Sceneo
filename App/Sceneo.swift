@@ -224,6 +224,7 @@ struct Root: View {
     @Environment(\.scenePhase) private var syncPhase
     @EnvironmentObject private var cloud: CloudStore
     @AppStorage("autoIndex") private var autoIndex = true
+    @State private var wasBackgrounded = false
     @State private var unified = true
     @EnvironmentObject var library: Library
     @Environment(\.horizontalSizeClass) var width
@@ -361,10 +362,17 @@ struct Root: View {
         }
         .task(id: library.movies.map(\.id)) { await index.trackImports(library.movies.map(\.id)) }
         .task(id: shares.items.map(\.id) + cloud.links.map(\.id)) {
-            await index.configure(shares, links: cloud.links, automatic: autoIndex)
+            await index.configure(shares, links: cloud.links, automatic: autoIndex, previews: autoArtwork)
         }
         .onChange(of: autoIndex) { _, enabled in
-            if enabled { index.scan(shares, refresh: true) }
+            if enabled { index.scan(shares, refresh: true, automaticSMB: autoArtwork) }
+        }
+        .onChange(of: syncPhase) { _, phase in
+            if phase == .background { wasBackgrounded = true }
+            if phase == .active {
+                index.foreground(shares, refresh: wasBackgrounded && autoIndex && autoArtwork)
+                wasBackgrounded = false
+            }
         }
         .onChange(of: shares.items) { previous, current in
             for old in previous where !current.contains(old) { index.remove(old.id) }

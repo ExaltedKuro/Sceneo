@@ -150,10 +150,22 @@ import AVFoundation
                               restoredIndex.hits.contains(where: { $0.entry.url == url }) else {
                             errors.append(stage); continue
                         }
+                        stage = "SMB automatic incremental artwork"
+                        await Stills.shared.clear(root: server.root)
+                        guard let top = scanner.hits.first(where: { !$0.entry.folder && $0.stack.count == 1 }),
+                              await Stills.shared.frame(top.entry.url, connection: server, revision: top.entry.revision) != nil else {
+                            errors.append(stage); continue
+                        }
+                        scanner.refreshSMB(store, ids: [hit.share.id])
+                        for _ in 0..<240 where scanner.running { try await Task.sleep(for: .milliseconds(100)) }
+                        guard !scanner.running, scanner.lastCounts.cached == 1, scanner.lastCounts.generated == 1,
+                              await Stills().savedImage(hit.entry, root: server.root) != nil else {
+                            errors.append(stage); continue
+                        }
                         stage = "SMB bulk and persistent artwork"
                         scanner.scan(store, artwork: true)
                         for _ in 0..<240 where scanner.running { try await Task.sleep(for: .milliseconds(100)) }
-                        guard scanner.showPreviewResult,
+                        guard scanner.showPreviewResult, scanner.lastCounts.cached == 2, scanner.lastCounts.generated == 0,
                               await Stills().savedImage(hit.entry, root: server.root) != nil else {
                             errors.append(stage); continue
                         }
