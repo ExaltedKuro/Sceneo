@@ -24,12 +24,8 @@ struct NightBackdrop: View {
 struct SceneoMark: View {
     var body: some View {
         HStack(spacing: 7) {
-            ZStack {
-                Image(systemName: "play.fill").font(.system(size: 23, weight: .heavy))
-                    .foregroundStyle(Cinema.beam)
-                Image(systemName: "sparkle").font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Cinema.gold).offset(x: 9, y: -10)
-            }
+            Image("Signature").resizable().frame(width: 36, height: 36)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             Text("Sceneo").font(.system(.title2, design: .rounded, weight: .heavy)).tracking(-0.7)
                 .foregroundStyle(LinearGradient(colors: [.white, Cinema.silver], startPoint: .top, endPoint: .bottom))
         }.accessibilityElement(children: .ignore).accessibilityLabel("Sceneo")

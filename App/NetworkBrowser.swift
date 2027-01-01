@@ -130,7 +130,11 @@ struct NetworkBrowser: View {
             if visible.isEmpty {
                 ContentUnavailableView(search.isEmpty ? "Empty folder" : "No matches", systemImage: "folder")
             } else {
-                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }, motion: motion) { entry in
+                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }, motion: motion,
+                          location: search.isEmpty ? folders.last?.absoluteString : nil, preload: { nearby in
+                    guard autoArtwork, PreviewNetwork.shared.permitted else { return }
+                    await Stills.shared.warm(nearby, root: server.root)
+                }) { entry in
                     let playable = Self.isVideo(entry.url)
                     Button {
                         if entry.folder { browse(server, entry.url) }
@@ -239,7 +243,7 @@ struct NetworkBrowser: View {
                         }
                         Menu {
                             Button("Save folder videos offline", systemImage: "arrow.down.circle") { downloadFolder = true }
-                                .disabled(downloads.busy || !entries.contains { !$0.folder && Self.isVideo($0.url) })
+                                .disabled(!entries.contains { !$0.folder && Self.isVideo($0.url) })
                             Button("Refresh", systemImage: "arrow.clockwise") { browse(connection, current) }
                             if let close { Button("Libraries") { cancel(); close() } }
                             else {
@@ -344,7 +348,11 @@ struct NetworkBrowser: View {
     private func connect(restoring: Bool = false, reuse: NetworkConnection? = nil) {
         perform(restoring: restoring) {
             var server: NetworkConnection
-            if let reuse { server = reuse } else { server = try await newConnection() }
+            if let reuse { server = reuse }
+            else if restoring, let saved {
+                server = try NetworkConnection(address: address, kind: kind, user: user, password: password)
+                server.connectInBackground(encrypted: saved.encrypted)
+            } else { server = try await newConnection() }
             try Task.checkCancellation()
             if kind == .direct {
                 try await open(server, server.root)
@@ -362,6 +370,8 @@ struct NetworkBrowser: View {
                 do {
                     if let cached = server.cachedListing(directory) {
                         items = cached.rows
+                    } else if restoring, let saved, let disk = await FolderCache.shared.load(directory, share: saved) {
+                        items = disk
                     } else {
                         do { items = try await server.list(directory) }
                         catch {
@@ -415,6 +425,11 @@ struct NetworkBrowser: View {
             return
         }
         perform {
+            if url != folders.last, let share, let disk = await FolderCache.shared.load(url, share: share) {
+                try Task.checkCancellation()
+                showFolder(server, url, items: disk, up: up)
+                return
+            }
             let (live, items) = try await readFolder(url, on: server)
             try Task.checkCancellation()
             adopt(live, replacing: server)
@@ -489,6 +504,7 @@ struct NetworkBrowser: View {
                     }
                     staleFolder = nil
                     if entries != rows { entries = rows }
+                    if let share { await FolderCache.shared.save(rows, in: directory, share: share) }
                 } catch {
                     guard stillVisible() else { return }
                     staleFolder = directory
@@ -503,12 +519,15 @@ struct NetworkBrowser: View {
         let files = (entries + nested).filter {
             !$0.folder && Self.isVideo($0.url) && $0.url.deletingLastPathComponent() == source.deletingLastPathComponent()
         }
-        return PlayQueue(files.map(\.url)) { url in
+        var queue = PlayQueue(files.map(\.url)) { url in
             let stream = try await connection.open(url)
             let library = share.map { Library(share: $0) } ?? Library(memory: true)
             let movie = try library.networkMovie(id: stream.mediaID, title: stream.title)
             return PlayItem(movie: movie, library: library, url: stream.playbackURL, stream: stream)
         }
+        queue.directoryRoot = connection.root
+        queue.entries = Dictionary(files.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        return queue
     }
 
     private func play(_ server: NetworkConnection, _ url: URL) {

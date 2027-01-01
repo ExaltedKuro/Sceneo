@@ -92,34 +92,55 @@ private struct SnapshotCover: UIViewRepresentable {
     var cancellable: Bool { job != nil }
     func cancel() { job?.cancel() }
 
+    struct Job: Identifiable {
+        let id = UUID()
+        let title: String
+        let load: @MainActor () async throws -> NetworkStream
+    }
+    @Published var waiting: [Job] = []
+    @Published private(set) var failed: [Job] = []
+    @Published var paused = false { didSet { if !paused { advance() } } }
+
     func saveFolder(_ entries: [NetworkEntry], server: NetworkConnection) {
-        guard !busy else { return }
-        let files = entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }
-        guard !files.isEmpty else { return }
+        waiting += entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }.map { entry in
+            Job(title: entry.name) { try await server.open(entry.url) }
+        }
+        advance()
+    }
+
+    func retry() {
+        waiting += failed
+        failed.removeAll()
+        advance()
+    }
+
+    func clear() { waiting.removeAll(); failed.removeAll() }
+
+    private func advance() {
+        guard !busy, !paused, !waiting.isEmpty else { return }
+        let next = waiting.removeFirst()
+        title = next.title
+        fraction = 0
         busy = true
         message = ""
-        fraction = 0
         job = Task {
-            defer { busy = false; job = nil }
-            var saved = 0
-            for (index, entry) in files.enumerated() {
-                guard !Task.isCancelled else { break }
-                title = "\(index + 1) of \(files.count) · \(entry.name)"
-                do {
-                    let stream = try await server.open(entry.url)
-                    defer { stream.cancel() }
-                    let file = try await Self.stage(stream) { part in
-                        self.fraction = (Double(index) + part) / Double(files.count)
-                    }
-                    defer { try? FileManager.default.removeItem(at: file) }
-                    try Task.checkCancellation()
-                    try library.adopt(file, title: entry.name)
-                    saved += 1
-                } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
-                    break
-                } catch { continue }
+            defer { job = nil; busy = false; advance() }
+            do {
+                let stream = try await next.load()
+                defer { stream.cancel() }
+                let file = try await Self.stage(stream) { self.fraction = $0 }
+                defer { try? FileManager.default.removeItem(at: file) }
+                try Task.checkCancellation()
+                try library.adopt(file, title: next.title)
+                message = "Saved to On device"
+            } catch {
+                if Task.isCancelled { message = "Download cancelled" }
+                else {
+                    failed.append(next)
+                    message = "Save failed. Retry in Performance & storage."
+                    if (error as? CocoaError)?.code == .fileWriteOutOfSpace { paused = true }
+                }
             }
-            message = (Task.isCancelled ? "Stopped. " : "") + "\(saved) of \(files.count) saved to On device."
         }
     }
 
@@ -129,31 +150,15 @@ private struct SnapshotCover: UIViewRepresentable {
         title = url.lastPathComponent
         message = ""
         fraction = 0
-        defer { busy = false }
+        defer { busy = false; advance() }
         let before = Set(library.movies.map(\.id))
         await library.add(url)
         message = library.movies.contains { !before.contains($0.id) } ? "Saved to On device" : "Copy failed"
     }
 
     func start(_ original: NetworkStream) {
-        guard !busy else { return }
-        busy = true
-        title = original.title
-        fraction = 0
-        message = ""
-        let stream = original.previewStream()
-        job = Task {
-            defer { stream.cancel(); busy = false; job = nil }
-            do {
-                let file = try await Self.stage(stream) { value in self.fraction = value }
-                defer { try? FileManager.default.removeItem(at: file) }
-                try Task.checkCancellation()
-                try library.adopt(file, title: stream.title)
-                message = "Saved to On device"
-            } catch {
-                message = Task.isCancelled ? "Download cancelled" : "Save failed. Check available storage and reconnect to the source."
-            }
-        }
+        waiting.append(Job(title: original.title) { original.previewStream() })
+        advance()
     }
 
     nonisolated static func stage(_ stream: NetworkStream, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
@@ -183,6 +188,39 @@ private struct SnapshotCover: UIViewRepresentable {
     }
 }
 
+struct DownloadQueue: View {
+    @EnvironmentObject private var store: OfflineStore
+    var body: some View {
+        if store.busy {
+            ProgressView(store.title, value: store.fraction)
+            if store.cancellable { Button("Cancel current download") { store.cancel() } }
+        }
+        if !store.message.isEmpty { Text(store.message).font(.caption) }
+        if store.waiting.isEmpty && !store.busy && store.failed.isEmpty { Text("No downloads queued") }
+        if !store.waiting.isEmpty || store.paused || store.busy {
+            Toggle("Pause after current file", isOn: $store.paused)
+            ForEach(store.waiting) { item in
+                HStack {
+                    Text(item.title).lineLimit(1)
+                    Spacer()
+                    Button("Move up", systemImage: "arrow.up.to.line") {
+                        guard let index = store.waiting.firstIndex(where: { $0.id == item.id }) else { return }
+                        let moved = store.waiting.remove(at: index)
+                        store.waiting.insert(moved, at: 0)
+                    }.labelStyle(.iconOnly).buttonStyle(.borderless)
+                    Button("Remove", systemImage: "xmark") { store.waiting.removeAll { $0.id == item.id } }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+            }
+        }
+        if !store.failed.isEmpty { Button("Retry \(store.failed.count) failed downloads") { store.retry() } }
+        if !store.waiting.isEmpty || !store.failed.isEmpty {
+            Button("Clear waiting and failed downloads", role: .destructive) { store.clear() }
+            Text("The queue lasts until you quit Sceneo. Keep connected sources available.").font(.caption)
+        }
+    }
+}
+
 struct OfflineAction: View {
     @EnvironmentObject private var downloads: OfflineStore
     let stream: NetworkStream
@@ -192,6 +230,7 @@ struct OfflineAction: View {
                 Text(downloads.title).lineLimit(1)
                 ProgressView(value: downloads.fraction)
                 if downloads.cancellable { Button("Cancel download", role: .destructive) { downloads.cancel() } }
+                Button("Add to download queue") { downloads.start(stream) }
             } else {
                 Button("Save offline · " + ByteCountFormatter.string(fromByteCount: stream.length, countStyle: .file),
                        systemImage: "arrow.down.circle") { downloads.start(stream) }
@@ -260,7 +299,8 @@ struct CloudCopy: View {
 
 @MainActor final class VisualIndex: ObservableObject {
     static let shared = VisualIndex()
-    @Published private(set) var words = [String: String]()
+    private(set) var revision = 0
+    @Published private(set) var words = [String: String]() { didSet { revision &+= 1 } }
     @Published private(set) var scanning = false
     @Published var status = ""
     private let file = SharedFolder.base.appending(path: "visual-labels.json")

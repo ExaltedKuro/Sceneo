@@ -173,6 +173,17 @@ final class NetworkConnection {
         smb?.disconnectShare(gracefully: false, completionHandler: nil)
     }
 
+    @MainActor private var handshake: Task<Void, Error>?
+    @MainActor func connectInBackground(encrypted: Bool) {
+        handshake = Task { try await self.connect(encrypted: encrypted) }
+    }
+    @MainActor private func waitForConnection() async throws {
+        if let handshake {
+            try await handshake.value
+            self.handshake = nil
+        }
+        try Task.checkCancellation()
+    }
     func connect(encrypted: Bool = true) async throws {
         if let smb, let share = root.path.split(separator: "/").first {
             try await smb.connectShare(name: String(share), encrypted: encrypted)
@@ -192,6 +203,7 @@ final class NetworkConnection {
 
     func list(_ url: URL) async throws -> [NetworkEntry] {
         try check(url)
+        try await waitForConnection()
         let started = ContinuousClock.now
         let rows = try await readDirectory(url)
         try Task.checkCancellation()
@@ -236,6 +248,7 @@ final class NetworkConnection {
 
     func open(_ url: URL) async throws -> NetworkStream {
         try check(url)
+        try await waitForConnection()
         let length: Int64
         var revision: String?
         if let smb {
@@ -330,6 +343,26 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
         NetworkStream(connection: connection, url: source, length: length, revision: revision, read: cloudRead)
     }
 
+    // Only use siblings explicitly returned in the authenticated directory listing.
+    @MainActor func companion(_ suffixes: [String], limit: Int) async -> Data? {
+        guard let connection, connection.kind != .direct,
+              let listing = connection.cachedListing(source.deletingLastPathComponent()) else { return nil }
+        let stem = source.deletingPathExtension().lastPathComponent
+        let names = Set(suffixes.map { (stem + $0).lowercased() })
+        guard let file = listing.rows.first(where: { !$0.folder && names.contains($0.name.lowercased()) }),
+              let stream = try? await connection.open(file.url) else { return nil }
+        defer { stream.cancel() }
+        guard stream.length > 0, stream.length <= Int64(limit) else { return nil }
+        var data = Data()
+        while data.count < Int(stream.length) {
+            let offset = Int64(data.count)
+            guard !Task.isCancelled, let part = try? await stream.read(offset..<min(offset + 262144, stream.length)),
+                  !part.isEmpty else { return nil }
+            data.append(part)
+        }
+        return data
+    }
+
     func asset() -> AVURLAsset {
         let media = AVURLAsset(url: playbackURL)
         media.resourceLoader.setDelegate(self, queue: .main)
@@ -371,6 +404,7 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     @MainActor private func fetchBlock(_ range: Range<Int64>) async throws -> Data {
+        let started = ProcessInfo.processInfo.systemUptime
         for attempt in 0...2 {
             try Task.checkCancellation()
             do {
@@ -385,6 +419,7 @@ final class NetworkStream: NSObject, AVAssetResourceLoaderDelegate {
                 } else { throw NetworkProblem.connection }
                 try Task.checkCancellation()
                 guard size == 0 || size == length else { throw NetworkProblem.changed }
+                StreamStats.shared.sample(data.count, elapsed: ProcessInfo.processInfo.systemUptime - started)
                 if recent.count == blockLimit { recent.removeFirst() }
                 recent.append((range, data))
                 return data

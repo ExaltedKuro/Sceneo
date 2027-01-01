@@ -2,7 +2,27 @@ import XCTest
 @testable import SceneoCore
 
 final class CoreTests: XCTestCase {
+    func testPreviewMontage() {
+        XCTAssertEqual(PreviewSegment.montage(duration: 60).map(\.start), [6, 25, 44])
+        XCTAssertEqual(PreviewSegment.montage(duration: 300).map(\.start), [30, 145, 260])
+        XCTAssertEqual(PreviewSegment.montage(duration: 7200).map(\.start), [120, 3595, 7070])
+        for length in [3.0, 6, 12, 29, 30, 37.5, 59, 61, 120, 600, 1199, 1200, 5400] {
+            let clips = PreviewSegment.montage(duration: length)
+            XCTAssertEqual(clips.count, 3)
+            XCTAssertLessThanOrEqual(clips[0].length, 10)
+            XCTAssertEqual(clips[0].start, length - clips[2].start - clips[2].length, accuracy: 0.001)
+            for (a,b) in zip(clips, clips.dropFirst()) {
+                XCTAssertLessThanOrEqual(a.start + a.length, b.start + 0.001)
+            }
+        }
+        XCTAssertEqual(PreviewSegment.montage(duration: 2).count, 1)
+        XCTAssertTrue(PreviewSegment.montage(duration: .nan).isEmpty)
+        XCTAssertTrue(PreviewSegment.montage(duration: 0).isEmpty)
+    }
     func testPlayerAndFolderGestures() {
+        XCTAssertTrue(PlaybackPolicy.queueSwipe(dx: 12, dy: -90))
+        XCTAssertFalse(PlaybackPolicy.queueSwipe(dx: 90, dy: -60))
+        XCTAssertFalse(PlaybackPolicy.queueSwipe(dx: 0, dy: 100))
         XCTAssertTrue(PlaybackPolicy.dismissSwipe(start: 620, width: 800, dx: 20, dy: 130))
         XCTAssertFalse(PlaybackPolicy.dismissSwipe(start: 200, width: 800, dx: 0, dy: 220))
         XCTAssertFalse(PlaybackPolicy.dismissSwipe(start: 620, width: 800, dx: 5, dy: -150))

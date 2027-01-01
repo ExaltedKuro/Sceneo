@@ -335,7 +335,8 @@ struct DirectDriveView: View {
             TextField("Find in this folder", text: $query).textFieldStyle(.roundedBorder).padding(.horizontal)
             if rows.isEmpty { ContentUnavailableView("No items", systemImage: "folder") }
             else {
-                TitleGrid(rows, title: { $0.name }, folder: { $0.folder }, motion: motion) { entry in
+                TitleGrid(rows, title: { $0.name }, folder: { $0.folder }, motion: motion,
+                          location: query.isEmpty ? sessionID.uuidString + (path.last?.id ?? "") : nil) { entry in
                     let playable = entry.bytes > 0 && NetworkBrowser.isVideo(entry.url)
                     Button {
                         if entry.folder { load(path + [entry]) }

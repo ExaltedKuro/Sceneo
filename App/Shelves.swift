@@ -115,6 +115,7 @@ struct WatchShelf: View {
     @State private var selected: LibraryVideo?
     @State private var cloudReplay: CloudSelection?
     @State private var glow = false
+    @State private var home = HomeSelection()
 
     private var visibleHistory: [WatchedVideo] {
         let ids = Set(shares.items.map(\.id) + cloud.links.map(\.id))
@@ -122,12 +123,14 @@ struct WatchShelf: View {
     }
 
     var body: some View {
-        let videos = index.videos(library.movies, shares: shares.items, links: cloud.links)
-        let recent = Array(videos.sorted { $0.added > $1.added }.prefix(16))
+        let videos = home.videos
+        let recent = home.recent
         let last = visibleHistory.first
-        let watched = last.flatMap { video in videos.first { $0.matches(video) } }
+        let watched = home.watched
         let lead = watched ?? recent.first
-        let related = watched.map { suggestions(for: $0, videos: videos) } ?? []
+        let related = home.related
+        let key = [index.revision, library.revision, shares.items.hashValue, cloud.links.hashValue,
+                   visibleHistory.map(\.id).hashValue]
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 25) {
                 if history.failure { Text("Unable to load or save watch history.").padding(.horizontal) }
@@ -138,7 +141,7 @@ struct WatchShelf: View {
                 if !recent.isEmpty { strip("Recently added", recent) }
                 let picks = saved.all(in: library)
                 if !picks.isEmpty { savedRow(picks) }
-                if !related.isEmpty, let watched { strip("Because you watched " + watched.title, related) }
+                if !related.isEmpty { strip("Picked for you", related) }
                 if !shares.items.isEmpty { networks }
                 if !cloud.links.isEmpty {
                     Button(action: addCloud) {
@@ -154,20 +157,15 @@ struct WatchShelf: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 14)
         }
         .background { NightBackdrop() }
+        .task(id: key) {
+            let update = await HomeSelection.make(index.snapshot, local: library.movies, shares: shares.items,
+                                                  links: cloud.links, history: visibleHistory)
+            if !Task.isCancelled { home = update }
+        }
+        .onChange(of: shares.items) { _, _ in home = HomeSelection() }
+        .onChange(of: cloud.links) { _, _ in home = HomeSelection() }
         .sheet(item: $selected) { VideoDestination(video: $0) }
         .sheet(item: $cloudReplay) { CloudBrowser(selection: $0) }
-    }
-
-    private func suggestions(for lead: LibraryVideo, videos: [LibraryVideo]) -> [LibraryVideo] {
-        let words = Set(lead.title.lowercased().split { !$0.isLetter }.filter { $0.count > 3 })
-        return Array(videos.lazy.filter { candidate in
-            guard candidate.id != lead.id, candidate.movie?.watched != true else { return false }
-            let sameFolder = candidate.path?.source == lead.path?.source && lead.path != nil &&
-                candidate.path?.parts.dropLast() == lead.path?.parts.dropLast()
-            let sameCollection = lead.movie?.collection.isEmpty == false && candidate.movie?.collection == lead.movie?.collection
-            let similar = candidate.title.lowercased().split { !$0.isLetter }.contains { words.contains($0) }
-            return (sameFolder || sameCollection || similar) && !self.visibleHistory.contains(where: candidate.matches)
-        }.prefix(12))
     }
 
     private func feature(_ item: LibraryVideo, progress: WatchedVideo?, videos: [LibraryVideo]) -> some View {
@@ -418,6 +416,12 @@ actor Stills {
         SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    func removeLocal(_ id: String) {
+        let key = digest("local\n" + id)
+        cache.removeObject(forKey: key as NSString)
+        try? FileManager.default.removeItem(at: directory.appending(path: digest("local")).appending(path: key + ".jpg"))
+    }
+
     func clear(root: URL? = nil) {
         generation += 1
         cache.removeAllObjects()
@@ -442,11 +446,60 @@ actor Stills {
         return digest(scope + "\n" + (mediaID ?? (id + revision)))
     }
 
+    func cachedLocal(_ url: URL) -> CGImage? {
+        guard url.isFileURL else { return nil }
+        if url.pathExtension.lowercased() == "jpg" { return UIImage(contentsOfFile: url.path)?.cgImage }
+        let key = previewKey(url, scope: "local", revision: "")
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        return UIImage(contentsOfFile: directory.appending(path: digest("local")).appending(path: key + ".jpg").path)?.cgImage
+    }
+
     func savedImage(_ entry: NetworkEntry, root: URL) -> CGImage? {
         let scope = root.absoluteString
         let key = previewKey(entry.url, scope: scope, revision: entry.revision)
+        if let hit = cache.object(forKey: key as NSString) { return hit }
         let url = directory.appending(path: digest(scope)).appending(path: key + ".jpg")
-        return UIImage(contentsOfFile: url.path)?.cgImage
+        guard let image = UIImage(contentsOfFile: url.path)?.cgImage else { return nil }
+        cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
+        return image
+    }
+
+    func warm(_ nearby: [NetworkEntry], root: URL) async {
+        for entry in nearby where !entry.folder && NetworkBrowser.isVideo(entry.url) {
+            guard !Task.isCancelled, waitingVisible == 0 else { return }
+            _ = savedImage(entry, root: root)
+            await Task.yield()
+        }
+    }
+
+    // Only prune artwork in a fully listed scope, never after an incomplete walk.
+    func clean(active ids: Set<String>?, confirmed: [(URL?, UUID, [IndexedPath])]) async -> Int {
+        var removed = 0
+        let fm = FileManager.default
+        func prune(_ location: URL, keep: Set<String>) {
+            guard let files = try? fm.contentsOfDirectory(at: location, includingPropertiesForKeys: nil) else { return }
+            for file in files where file.pathExtension == "jpg" && !keep.contains(file.lastPathComponent) {
+                if Task.isCancelled { return }
+                if (try? fm.removeItem(at: file)) != nil { removed += 1 }
+            }
+        }
+        if let ids {
+            let keep = Set(ids.map { digest("local\n" + $0) + ".jpg" })
+            prune(directory.appending(path: digest("local")), keep: keep)
+        }
+        for (root, id, rows) in confirmed {
+            var keep = Set<String>()
+            for (i, row) in rows.enumerated() where !row.folder {
+                if i.isMultiple(of: 100) { await Task.yield() }
+                if Task.isCancelled { return removed }
+                if let root, let url = try? row.url(in: root) {
+                    keep.insert(previewKey(url, scope: root.absoluteString, revision: row.revision) + ".jpg")
+                } else if root == nil { keep.insert(row.artwork.lastPathComponent) }
+            }
+            let scope = root.map { digest($0.absoluteString) } ?? "cloud-" + id.uuidString
+            prune(directory.appending(path: scope), keep: keep)
+        }
+        return removed
     }
 
     struct Counts {
@@ -482,6 +535,8 @@ actor Stills {
                 let cached = saved(location.appending(path: key + ".jpg"))
                 if cached {
                     counts.cached += 1
+                } else if server != nil && !PreviewNetwork.shared.permitted {
+                    counts.missing += 1
                 } else {
                     group.addTask(priority: .utility) {
                         await self.frame(video.url, connection: server, revision: video.revision, bulk: true) != nil
@@ -540,6 +595,11 @@ actor Stills {
         defer { if !bulk { waitingVisible -= 1 } }
         while !Task.isCancelled {
             if let hit = cache.object(forKey: key as NSString) { return hit }
+            if bulk && (connection != nil || stream != nil) && !PreviewNetwork.shared.permitted { return nil }
+            if bulk && (ProcessInfo.processInfo.thermalState == .critical || ProcessInfo.processInfo.thermalState == .serious) {
+                try? await Task.sleep(for: .seconds(3))
+                continue
+            }
             if !active.contains(key) {
                 if let image = UIImage(contentsOfFile: file.path)?.cgImage {
                     cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
@@ -548,7 +608,7 @@ actor Stills {
                 if active.count < (bulk ? 2 : 3) && (!bulk || waitingVisible == 0) {
                     if stream != nil && !bulk { break }
                     let busy = await FullPlayback.isBusy
-                    if !busy && active.count < 3 && !active.contains(key) { break }
+                    if !busy && active.count < (bulk ? 2 : 3) && (!bulk || waitingVisible == 0) && !active.contains(key) { break }
                     try? await Task.sleep(for: .milliseconds(500))
                     continue
                 }
@@ -568,7 +628,9 @@ actor Stills {
         guard let duration = try? await asset.load(.duration).seconds,
               duration.isFinite, duration > 0 else { return nil }
         let generator = AVAssetImageGenerator(asset: asset)
-        generator.maximumSize = CGSize(width: 720, height: 405)
+        let preference = UserDefaults.standard.integer(forKey: "previewWidth")
+        let width = CGFloat([360, 720, 1080].contains(preference) ? preference : 720)
+        generator.maximumSize = CGSize(width: width, height: width * 9 / 16)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = CMTime(seconds: min(0.3, duration * 0.03), preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
@@ -609,7 +671,6 @@ struct Artwork: View {
             .clipped()
             .accessibilityHidden(true)
             .task(id: url.absoluteString + revision + (poster ? String(refresh) : "")) {
-                still = nil
                 guard !Task.isCancelled else { return }
                 let image = await Stills.shared.frame(url, connection: connection, poster: poster, revision: revision)
                 guard !Task.isCancelled else { return }
@@ -722,45 +783,41 @@ private struct TilePositions: PreferenceKey {
     }
 }
 
-struct TitleGrid<Item, Tile: View>: View {
-    private let tiles: [(item: Item, title: String, letter: String)]
-    private let letters: [String]
-    private let offsets: [String: Int]
-    private let tile: (Item) -> Tile
-    private let motion: FolderMotion?
+@MainActor private final class ScrollBookmark: ObservableObject {
+    private var pending: Task<Void, Never>?
+    private var last: (String, String, CGFloat)?
+    func update(_ location: String, id: String, anchor: CGFloat) {
+        last = (location, id, anchor)
+        pending?.cancel()
+        pending = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            self?.flush()
+        }
+    }
+    func flush() {
+        pending?.cancel()
+        guard let (key, id, anchor) = last else { return }
+        last = nil
+        Task { await FolderCache.shared.remember(key, id: id, anchor: anchor) }
+    }
+}
+
+struct OrderedGrid<Item: Identifiable, Tile: View>: View {
+    let items: [Item]
+    let order: GridOrder
+    let tile: (Item) -> Tile
+    let motion: FolderMotion?
+    let location: String?
+    let preload: (([Item]) async -> Void)?
+    private var letters: [String] { order.letters }
+    private var offsets: [String: Int] { order.offsets }
+    private var tiles: [GridOrder.Row] { order.rows }
+    @StateObject private var bookmark = ScrollBookmark()
     @State private var first: Int?
     @State private var dragging: String?
     @State private var pinned: String?
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var width
-
-    init(_ items: [Item], title: (Item) -> String, folder: (Item) -> Bool = { _ in false }, motion: FolderMotion? = nil, @ViewBuilder tile: @escaping (Item) -> Tile) {
-        self.tile = tile
-        self.motion = motion
-        let sorted = items.map { item -> (item: Item, title: String, letter: String) in
-            let name = title(item).trimmingCharacters(in: .whitespacesAndNewlines)
-            let initial = String(name.prefix(1)).folding(options: [.diacriticInsensitive, .widthInsensitive],
-                                                 locale: .current).uppercased()
-            let key = initial.first.map { $0.isLetter ? String($0) : "#" } ?? "#"
-            return (item, name, folder(item) ? "⌑" : key)
-        }.sorted {
-            if $0.letter != $1.letter {
-                if $0.letter == "⌑" { return true }
-                if $1.letter == "⌑" { return false }
-                return $0.letter < $1.letter
-            }
-            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-        }
-        tiles = sorted
-        var starts = [String: Int]()
-        var keys = [String]()
-        for (offset, entry) in sorted.enumerated() where starts[entry.letter] == nil {
-            starts[entry.letter] = offset
-            keys.append(entry.letter)
-        }
-        offsets = starts
-        letters = keys
-    }
 
     private var current: String {
         if let dragging { return dragging }
@@ -777,7 +834,7 @@ struct TitleGrid<Item, Tile: View>: View {
             ScrollView {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
                     ForEach(tiles.indices, id: \.self) { i in
-                        tile(tiles[i].item).background {
+                        tile(items[tiles[i].index]).background {
                             GeometryReader { frame in
                                 Color.clear.preference(key: TilePositions.self, value: [i: frame.frame(in: .named("titleGrid"))])
                             }
@@ -792,11 +849,24 @@ struct TitleGrid<Item, Tile: View>: View {
                 if pinned != nil { pinned = nil }
             })
             .onChange(of: letters) { _, _ in pinned = nil }
-            .onAppear {
+            .task(id: location) {
                 if let origin = motion?.restore,
                    let row = tiles.firstIndex(where: { $0.title == origin.name && $0.letter == "⌑" }) {
                     proxy.scrollTo(row, anchor: UnitPoint(x: 0.5, y: origin.scrollAnchor))
+                } else if let location, let saved = await FolderCache.shared.position(location), !Task.isCancelled {
+                    let ids = tiles.map { String(describing: items[$0.index].id) }
+                    if let row = await FolderCache.shared.find(saved.id, in: ids), !Task.isCancelled {
+                        proxy.scrollTo(row, anchor: UnitPoint(x: 0.5, y: CGFloat(saved.anchor)))
+                    }
                 }
+            }
+            .onDisappear { bookmark.flush() }
+            .task(id: (first ?? 0) / count) {
+                guard let preload else { return }
+                do { try await Task.sleep(for: .milliseconds(165)) } catch { return }
+                let start = max(0, (first ?? 0) - count)
+                let end = min(tiles.count, start + count * 7)
+                if start < end { await preload(tiles[start..<end].map { items[$0.index] }) }
             }
             .onPreferenceChange(TilePositions.self) { frames in
                 if let motion {
@@ -806,6 +876,10 @@ struct TitleGrid<Item, Tile: View>: View {
                 }
                 let next = GridPosition.current(frames, height: viewport.size.height, count: tiles.count)
                 if next != first { first = next }
+                if let location, let next, tiles.indices.contains(next), let frame = frames[next] {
+                    bookmark.update(location, id: String(describing: items[tiles[next].index].id),
+                                    anchor: frame.minY / max(1, viewport.size.height - frame.height))
+                }
             }
             .buttonStyle(.plain)
             .overlay(alignment: .trailing) {
@@ -891,6 +965,7 @@ private struct AlphabetRail: View {
                 .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                     let i = min(letters.count - 1, max(0, Int(value.location.y / step)))
                     guard letters.indices.contains(i), drag != letters[i] else { return }
+                    if !UserDefaults.standard.bool(forKey: "quietHaptics") { UISelectionFeedbackGenerator().selectionChanged() }
                     drag = letters[i]
                     jump(letters[i])
                 }.onEnded { _ in drag = nil })

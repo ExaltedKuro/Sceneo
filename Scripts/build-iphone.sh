@@ -14,6 +14,9 @@ plist="$app/Info.plist"
 framework="Frameworks/AMSMB2.framework/AMSMB2"
 test -d "$app"
 plutil -lint "$plist"
+test -s "$app/Assets.car"
+test "$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$plist")" = AppIcon
+test "$(plutil -extract CADisableMinimumFrameDurationOnPhone raw "$plist")" = true
 test "$(plutil -extract CFBundleSupportedPlatforms.0 raw "$plist")" = iPhoneOS
 test "$(plutil -extract CFBundleIdentifier raw "$plist")" = local.sceneo.development
 test "$(plutil -extract CFBundleVersion raw "$plist")" = "$GITHUB_RUN_NUMBER"

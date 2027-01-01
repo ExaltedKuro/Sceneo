@@ -470,7 +470,8 @@ struct CloudBrowser: View {
             if visible.isEmpty {
                 ContentUnavailableView(entries.isEmpty ? "Empty folder" : "No matches", systemImage: "folder")
             } else {
-                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }, motion: motion) { entry in
+                TitleGrid(visible, title: { $0.name }, folder: { $0.folder }, motion: motion,
+                          location: search.isEmpty ? stack.last?.absoluteString : nil) { entry in
                     Button {
                         if entry.folder { browse(stack + [entry.url]) }
                         else if let access { run { try await open(entry.url, using: access, saved: link) } }

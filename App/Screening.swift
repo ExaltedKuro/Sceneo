@@ -39,15 +39,66 @@ struct PlayItem {
     let library: Library
     let url: URL
     var stream: NetworkStream? = nil
+    var playlistKey: URL? = nil
+    var access: CloudAccess? = nil
 }
 
 struct PlayQueue {
     private(set) var urls: [URL]
+    var titles = [URL: String]()
+    var artwork = [URL: URL]()
+    var directoryRoot: URL?
+    var entries = [URL: NetworkEntry]()
     let load: @MainActor (URL) async throws -> PlayItem
 
     init(_ urls: [URL], load: @escaping @MainActor (URL) async throws -> PlayItem) {
-        self.urls = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        self.urls = Set(urls).sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         self.load = load
+    }
+
+    @MainActor static func playlist(_ videos: [LibraryVideo], library: Library, shares: SharedFolders,
+                                   cloud: CloudStore, index: MediaIndex) -> PlayQueue {
+        let urls = videos.indices.map { URL(string: "sceneo-list://item/\($0)")! }
+        var queue = PlayQueue([]) { key in
+            guard let i = Int(key.lastPathComponent), videos.indices.contains(i) else { throw NetworkProblem.changed }
+            let video = videos[i]
+            if let movie = video.movie {
+                guard let current = library.movies.first(where: { $0.id == movie.id }) else { throw NetworkProblem.changed }
+                return PlayItem(movie: current, library: library, url: library.url(current), playlistKey: key)
+            }
+            guard let row = video.path else { throw NetworkProblem.changed }
+            if let share = video.folder, shares.items.contains(share) {
+                let server: NetworkConnection
+                if let connected = index.server(share.id) { server = connected }
+                else {
+                    let login = await shares.login(share)
+                    if share.needsLogin && login == nil { throw NetworkProblem.permission }
+                    server = try NetworkConnection(address: share.root.absoluteString, kind: share.kind,
+                                                   user: login?.user ?? "", password: login?.password ?? "")
+                    try await server.connect(encrypted: share.encrypted)
+                    index.opened(share, server: server)
+                }
+                let stream = try await server.open(row.url(in: share.root))
+                let db = Library(share: share)
+                let movie = try db.networkMovie(id: stream.mediaID, title: stream.title)
+                return PlayItem(movie: movie, library: db, url: stream.playbackURL, stream: stream, playlistKey: key)
+            }
+            guard let link = video.link, cloud.links.contains(link) else { throw NetworkProblem.permission }
+            let (grant, _) = try await Task.detached { try CloudAccess.restore(link) }.value
+            let url = try row.url(in: grant.root)
+            let id = try await Task.detached { try grant.prepare(url) }.value
+            let db = Library(cloud: link)
+            db.cloudItem = row
+            let movie = try db.networkMovie(id: id, title: video.title)
+            return PlayItem(movie: movie, library: db, url: url, playlistKey: key, access: grant)
+        }
+        queue.urls = urls
+        for (key, video) in zip(urls, videos) {
+            queue.titles[key] = video.title
+            if let movie = video.movie { queue.artwork[key] = library.url(movie) }
+            if video.link != nil { queue.artwork[key] = video.path?.artwork }
+        }
+        return queue
     }
 
     func following(_ url: URL) -> URL? {
@@ -62,6 +113,7 @@ struct PlayQueue {
             return PlayItem(movie: movie, library: library, url: url)
         }
         queue.urls = movies.map { library.url($0) }
+        for movie in movies { queue.titles[library.url(movie)] = movie.title }
         return queue
     }
 }
@@ -84,21 +136,44 @@ struct PlayerSwipes: ViewModifier {
     let level: () -> Float
     let change: (Float) -> Void
     let close: () -> Void
+    @Environment(\.showVideos) private var showVideos
     @AppStorage("swipeVolume") private var volume = true
     @AppStorage("swipeDismiss") private var exit = true
     @GestureState private var initial: Float?
+    @AppStorage("brightnessGesture") private var brightness = true
+    @GestureState private var initialBrightness: CGFloat?
+    @State private var levelText = ""
+    private func center(_ x: CGFloat) -> Bool {
+        brightness && x > width * 0.28 && x < width * 0.43
+    }
 
     func body(content: Content) -> some View {
         content.simultaneousGesture(DragGesture(minimumDistance: 14)
             .updating($initial) { _, value, _ in if value == nil { value = level() } }
+            .updating($initialBrightness) { _, value, _ in if value == nil { value = UIScreen.main.brightness } }
             .onChanged { event in
                 let delta = event.translation
-                guard volume, event.startLocation.x < width / 2, abs(delta.height) > abs(delta.width) * 1.3 else { return }
+                if center(event.startLocation.x), abs(delta.height) > abs(delta.width) * 1.3 {
+                    let next = min(1, max(0.02, (initialBrightness ?? UIScreen.main.brightness) - delta.height / 300))
+                    UIScreen.main.brightness = next
+                    levelText = "\(Int(next * 100))%"
+                    return
+                }
+                guard volume, event.startLocation.x < (brightness ? width * 0.28 : width / 2), abs(delta.height) > abs(delta.width) * 1.3 else { return }
                 change(min(1, max(0, (initial ?? level()) - Float(delta.height / 240))))
             }.onEnded { event in
-                if exit && PlaybackPolicy.dismissSwipe(start: event.startLocation.x, width: width,
+                levelText = ""
+                if event.startLocation.x >= (brightness ? width * 0.43 : width / 2),
+                   PlaybackPolicy.queueSwipe(dx: event.translation.width, dy: event.translation.height) { showVideos?(); return }
+                if exit && !center(event.startLocation.x) && PlaybackPolicy.dismissSwipe(start: event.startLocation.x, width: width,
                     dx: event.translation.width, dy: event.translation.height) { close() }
             })
+            .overlay {
+                if !levelText.isEmpty {
+                    Label(levelText, systemImage: "sun.max.fill").padding().background(.thinMaterial, in: Capsule())
+                        .offset(y: -64).allowsHitTesting(false)
+                }
+            }
     }
 }
 
@@ -129,22 +204,32 @@ struct Screening: View {
     @State var item: PlayItem
     let queue: PlayQueue?
     @Binding var presented: Bool
-    private func close() { advancing = false; presented = false }
+    private func close() { request = nil; presented = false }
     init(item: PlayItem, queue: PlayQueue?, presented: Binding<Bool>) {
         self._presented = presented
         self._item = State(initialValue: item)
         self.queue = queue
     }
     @AppStorage("autoplayNext") private var autoplay = false
-    @State private var advancing = false
+    @State private var originalBrightness: CGFloat?
+    @State private var request: URL?
+    @State private var automaticAdvance = false
+    @State private var showingVideos = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private func showTray(_ enabled: Bool) {
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.26)) { showingVideos = enabled }
+    }
     @State private var failed = false
     @State private var compatibility = false
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        let next = queue?.following(item.stream?.source ?? item.url)
+        let current = item.playlistKey ?? item.stream?.source ?? item.url
+        let next = queue?.following(current)
+        let reveal: (() -> Void)? = (queue?.urls.count ?? 0) > 1 ? { showTray(true) } : nil
         let finished: () -> Void = {
-            if autoplay && next != nil && phase == .active { advancing = true }
+            if (autoplay || item.playlistKey != nil), let next, phase == .active,
+               !showingVideos, request == nil { automaticAdvance = true; request = next }
         }
         ZStack {
             if compatibility {
@@ -153,27 +238,36 @@ struct Screening: View {
                 FullPlayer(movie: item.movie, url: item.url, stream: item.stream, finished: finished,
                            useVLC: { compatibility = true }, close: close).environmentObject(item.library)
             }
-            if advancing {
+            if showingVideos, let queue {
+                QueueTray(queue: queue, current: current, dismiss: { showTray(false) }) { target in
+                    showTray(false)
+                    if target != current { automaticAdvance = false; request = target }
+                }.transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if request != nil {
                 VStack {
-                    ProgressView("Opening next video…")
-                    Button("Cancel") { advancing = false }
+                    ProgressView(automaticAdvance ? "Opening next video…" : "Opening video…")
+                    Button("Cancel") { request = nil }
                 }.padding(18).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
             }
         }
-        .id(item.movie.id)
-        .task(id: advancing) {
-            guard advancing, let next, let queue else { return }
+        .environment(\.showVideos, reveal)
+        .id(current)
+        .task(id: request) {
+            guard let target = request, let queue else { return }
             do {
-                try await Task.sleep(for: .seconds(3))
-                let following = try await queue.load(next)
+                if automaticAdvance { try await Task.sleep(for: .seconds(3)) }
+                let following = try await queue.load(target)
                 try Task.checkCancellation()
-                guard advancing, phase == .active else { advancing = false; return }
-                advancing = false
+                guard request == target, phase == .active else { request = nil; return }
+                request = nil
                 item = following
-            } catch { if !Task.isCancelled { advancing = false; failed = true } }
+            } catch { if !Task.isCancelled { request = nil; failed = true } }
         }
-        .alert("The next video is unavailable.", isPresented: $failed) { Button("OK") {} }
+        .alert("This video is unavailable.", isPresented: $failed) { Button("OK") {} }
         .modifier(FullscreenOrientation())
+        .onAppear { if originalBrightness == nil { originalBrightness = UIScreen.main.brightness } }
+        .onDisappear { if let originalBrightness { UIScreen.main.brightness = originalBrightness } }
     }
 }
 
@@ -236,6 +330,10 @@ private struct CompatibilityPlayer: View {
     let finished: () -> Void
     let close: () -> Void
     let native: () -> Void
+    @AppStorage("skipSeconds") private var skip = 15
+    @AppStorage("doubleTapSeek") private var taps = true
+    @AppStorage("showSkip") private var showSkip = true
+    @Environment(\.showVideos) private var showVideos
     @State private var volumeNotice = ""
     @State private var seekUntil = Date.distantPast
     @Environment(\.scenePhase) private var phase
@@ -266,7 +364,14 @@ private struct CompatibilityPlayer: View {
             VideoCanvas(player: player).ignoresSafeArea().allowsHitTesting(false)
             if visible || failed || ended { Color.black.opacity(0.38).ignoresSafeArea().allowsHitTesting(false) }
             GeometryReader { proxy in
-                Color.clear.contentShape(Rectangle()).onTapGesture { visible.toggle() }
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture(count: 2, coordinateSpace: .local) { location in
+                        guard taps else { visible.toggle(); return }
+                        let delta = PlaybackPolicy.tapOffset(fraction: Double(location.x / max(1, proxy.size.width)), interval: skip)
+                        if delta != 0 { seek(time + Double(delta)) }
+                        else if playing { player.pause() } else { player.play() }
+                    }
+                    .onTapGesture { visible.toggle() }
                     .modifier(PlayerSwipes(width: proxy.size.width, level: { Float(player.audio?.volume ?? 100) / 100 },
                         change: { value in
                             guard let audio = player.audio else { return }
@@ -279,6 +384,7 @@ private struct CompatibilityPlayer: View {
                 VStack {
                     HStack {
                         PlayerClose(close: close)
+                        if let showVideos { Button("Videos", systemImage: "rectangle.stack", action: showVideos).labelStyle(.iconOnly) }
                         Text(item.movie.title).lineLimit(1)
                         Spacer()
                         Button("Use iOS player", action: native)
@@ -288,11 +394,11 @@ private struct CompatibilityPlayer: View {
                     else if ended { Text("Video finished") }
                     else {
                         HStack(spacing: 44) {
-                            Button { seek(time - 15) } label: { Image(systemName: "gobackward.15") }
+                            if showSkip { Button { seek(time - Double(skip)) } label: { Image(systemName: "gobackward") } }
                             Button { if playing { player.pause() } else { player.play() } } label: {
                                 Image(systemName: playing ? "pause.fill" : "play.fill")
                             }
-                            Button { seek(time + 15) } label: { Image(systemName: "goforward.15") }
+                            if showSkip { Button { seek(time + Double(skip)) } label: { Image(systemName: "goforward") } }
                         }.font(.largeTitle)
                     }
                     Spacer()
@@ -325,6 +431,7 @@ private struct CompatibilityPlayer: View {
             if let stream = item.stream { media = VLCMedia(stream: VideoInput(stream)) }
             else { media = VLCMedia(url: item.url) }
             guard let media else { failed = true; return }
+            FullPlayback.vlcActive = true
             player.media = media
             player.play()
             var tick = 0
@@ -357,6 +464,87 @@ private struct CompatibilityPlayer: View {
             }
         }
         .onChange(of: phase) { _, value in if value == .background { checkpoint(); player.pause() } }
-        .onDisappear { checkpoint(); player.stop(); player.drawable = nil }
+        .onDisappear { FullPlayback.vlcActive = false; checkpoint(); player.stop(); player.drawable = nil }
+    }
+}
+
+private enum ShowVideosKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+extension EnvironmentValues {
+    var showVideos: (() -> Void)? {
+        get { self[ShowVideosKey.self] }
+        set { self[ShowVideosKey.self] = newValue }
+    }
+}
+
+private struct QueueTray: View {
+    let queue: PlayQueue
+    let current: URL
+    let dismiss: () -> Void
+    let select: (URL) -> Void
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.36).ignoresSafeArea().onTapGesture(perform: dismiss)
+            VStack(spacing: 8) {
+                Capsule().fill(Cinema.silver.opacity(0.6)).frame(width: 40, height: 4)
+                HStack {
+                    Text("In this queue").font(.headline)
+                    if let index = queue.urls.firstIndex(of: current) {
+                        Text("\(index + 1) of \(queue.urls.count)").font(.caption.monospacedDigit()).foregroundStyle(Cinema.gold)
+                    }
+                    Spacer()
+                    Button("Hide videos", systemImage: "chevron.down", action: dismiss)
+                        .labelStyle(.iconOnly).frame(width: 44, height: 34)
+                }.padding(.horizontal, 18)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 14) {
+                            ForEach(queue.urls, id: \.self) { url in
+                                Button { select(url) } label: {
+                                    QueueCard(queue: queue, url: url, playing: url == current)
+                                }.buttonStyle(.plain).id(url)
+                            }
+                        }.padding(.horizontal, 18)
+                    }.scrollIndicators(.hidden)
+                    .onAppear { proxy.scrollTo(current, anchor: .center) }
+                }.frame(height: 134)
+            }.padding(.vertical, 10)
+                .background(Cinema.panel.opacity(0.97), in: RoundedRectangle(cornerRadius: 22))
+                .padding(.horizontal, 10).padding(.bottom, 6)
+        }
+        .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { value in
+            if value.translation.height > 52 && value.translation.height > abs(value.translation.width) { dismiss() }
+        })
+    }
+}
+
+private struct QueueCard: View {
+    let queue: PlayQueue
+    let url: URL
+    let playing: Bool
+    @State private var image: CGImage?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack {
+                Cinema.velvet
+                if let image { Image(decorative: image, scale: 1).resizable().scaledToFill() }
+                else { Image(systemName: "film").font(.title) }
+                if playing {
+                    Label("Now playing", systemImage: "play.fill").font(.caption.bold())
+                        .padding(7).background(.black.opacity(0.82), in: Capsule())
+                }
+            }.frame(width: 156, height: 88).clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay { RoundedRectangle(cornerRadius: 12).stroke(playing ? Cinema.gold : Cinema.silver.opacity(0.18), lineWidth: playing ? 2 : 1) }
+            Text(queue.titles[url] ?? url.lastPathComponent).font(.caption.bold()).lineLimit(2, reservesSpace: true)
+        }.foregroundStyle(playing ? Cinema.gold : .white).frame(width: 156)
+            .task(id: url) {
+                let source = queue.artwork[url] ?? url
+                if let entry = queue.entries[url], let root = queue.directoryRoot {
+                    image = await Stills.shared.savedImage(entry, root: root)
+                } else if source.isFileURL {
+                    image = await Stills.shared.cachedLocal(source)
+                }
+            }
     }
 }

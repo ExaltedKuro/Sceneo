@@ -174,6 +174,18 @@ import Foundation
             captureIndex()
             stage = "iPhone landscape playback and portrait restoration"
             if let failure = try await checkOrientation() { stage = failure; return }
+            stage = "Season grouping, metadata, grid and playback queue"
+            let episode = MediaName("Northern.Skies.S02E04.1080p.mkv")
+            var notes = FilmInfo()
+            notes.readNotes(Data("<movie><rating>8.1</rating><plot>Snow &amp; ice</plot></movie>".utf8))
+            let ten = (1...10).reversed().map { URL(fileURLWithPath: "/Clip \($0).mp4") }
+            let ordered = PlayQueue(ten) { _ in throw NetworkProblem.connection }
+            let grid = await GridOrder.make(ten.map { GridLabel(title: $0.lastPathComponent, folder: false) })
+            guard episode.title == "Northern Skies", episode.season == 2, episode.episode == 4,
+                  notes.rating == "8.1", notes.synopsis == "Snow & ice",
+                  ordered.urls == Array(ten.reversed()), ordered.following(ten[6]) == ten[5],
+                  grid.rows.map(\.index) == Array(ten.indices.reversed()),
+                  UIImage(named: "Signature") != nil else { return }
             stage = "Files bookmarks, browsing, movie resume and removal"
             guard let cloudFixture = Bundle.main.url(forResource: "playback", withExtension: "mp4"),
                   try await checkCloud(cloudFixture) else { return }
@@ -249,6 +261,16 @@ import Foundation
                 guard player.isMuted else { return }
                 preview.toggleMute(token)
                 guard !player.isMuted else { return }
+                if attempt == 1 {
+                    stage = "Three-part preview playback"
+                    var reached = 0
+                    for _ in 0..<300 {
+                        reached = max(reached, preview.clipNumber)
+                        if preview.player == nil { break }
+                        try await Task.sleep(for: .milliseconds(100))
+                    }
+                    guard reached == 3, preview.message == "Preview finished" else { return }
+                }
                 preview.stop(token)
                 guard preview.player == nil, preview.muted else { return }
             }

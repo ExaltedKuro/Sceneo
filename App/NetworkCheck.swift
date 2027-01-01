@@ -115,6 +115,10 @@ import AVFoundation
                                                       encrypted: true, needsLogin: true, remembered: true)
                         browser.opened(remembered, server: server)
                         guard browser.reusableServer(for: remembered) === server else { errors.append(stage); continue }
+                        stage = "SMB persistent listings and sign-in isolation"
+                        await FolderCache.shared.save(rows, in: server.root, share: remembered)
+                        guard await FolderCache().load(server.root, share: remembered) == rows,
+                              await FolderCache().load(server.root, share: share) == nil else { errors.append(stage); continue }
                     } else if kind != .direct {
                         stage = "HTTPS WebDAV library restore"
                         let web = try store.save(root: server.root, label: "Cloud", encrypted: true,

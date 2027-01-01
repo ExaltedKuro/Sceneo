@@ -254,6 +254,7 @@ struct PreviewBatchButton: View {
                     guard file.bytes > 0, NetworkBrowser.isVideo(file.url) else { continue }
                     let row = file.poster(id)
                     if await Stills.shared.savedPoster(row) { counts.cached += 1; continue }
+                    guard PreviewNetwork.shared.permitted else { counts.missing += 1; continue }
                     let stream = NetworkStream(url: file.url, length: file.bytes, revision: nil) { range in
                         try await drive.read(file, range)
                     }
@@ -278,9 +279,17 @@ struct PreviewBatchButton: View {
     private var job: Task<Void, Never>?
     private var generation = UUID()
     private var indexed = Set<UUID>()
+    private var roots = [UUID: URL]()
+    var completeRows: [(URL?, UUID, [IndexedPath])] {
+        indexed.compactMap { id in
+            guard let list = rows[id], roots[id] != nil || cloud.contains(where: { $0.id == id }) else { return nil }
+            return (roots[id], id, list)
+        }
+    }
     private var sessions = [UUID: WeakSession]()
 
-    @Published private(set) var rows = [UUID: [IndexedPath]]()
+    private(set) var revision = 0
+    @Published private(set) var rows = [UUID: [IndexedPath]]() { didSet { revision &+= 1 } }
     @Published private(set) var cloudFailures = [String]()
     private var cloud: [CloudLink] = []
     private var retained = [UUID: NetworkConnection]()
@@ -302,7 +311,7 @@ struct PreviewBatchButton: View {
         }
         retained[folder.id] = server
     }
-    @Published private(set) var imports = [String: Date]()
+    @Published private(set) var imports = [String: Date]() { didSet { revision &+= 1 } }
     func trackImports(_ ids: [String]) async {
         let local = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
         let paths = ids.map { IndexedPath(source: local, parts: [$0], folder: false, revision: "", discovered: .distantPast) }
@@ -547,6 +556,7 @@ struct PreviewBatchButton: View {
                         rows[folder.id] = snapshot
                         hits.removeAll { $0.share.id == folder.id }
                         hits.append(contentsOf: batch)
+                        roots[folder.id] = folder.root
                         indexed.insert(folder.id)
                     }
                     else { failures += errors; unavailable.append(folder); indexed.remove(folder.id) }
@@ -594,6 +604,11 @@ struct PreviewBatchButton: View {
                 await prepare(entries, server)
                 guard generation == token else { return }
             }
+            if !targets.isEmpty || !locations.isEmpty {
+                let scanned = Set(targets.map(\.id) + locations.map(\.id))
+                _ = await Stills.shared.clean(active: nil, confirmed: completeRows.filter { scanned.contains($0.1) })
+                guard generation == token else { return }
+            }
             lastCounts = counts
             status = artwork || !batches.isEmpty ? counts.summary : "\(rows.values.reduce(0) { $0 + $1.count }) remote items indexed"
             if failures > 0 { status += " · \(failures) inaccessible locations" }
@@ -632,6 +647,24 @@ struct LibraryVideo: Identifiable {
 }
 
 extension MediaIndex {
+    func videos(_ movies: [Movie], shares: [SharedFolder], links: [CloudLink]) -> [LibraryVideo] {
+        LibrarySnapshot(rows: rows, imports: imports).videos(movies, shares: shares, links: links)
+    }
+
+    var snapshot: LibrarySnapshot { LibrarySnapshot(rows: rows, imports: imports) }
+}
+
+struct LibrarySnapshot {
+    let rows: [UUID: [IndexedPath]]
+    let imports: [String: Date]
+
+    func filtered(_ movies: [Movie], shares: [SharedFolder], links: [CloudLink], rule: SmartRule,
+                  labels: [String: String]) async -> [LibraryVideo] {
+        let all = videos(movies, shares: shares, links: links)
+        if rule.query.isEmpty && rule.source == "All" && rule.state == "Any status" { return all }
+        return all.filter { !Task.isCancelled && rule.includes($0, labels: labels[$0.movie?.id ?? ""] ?? "") }
+    }
+
     func videos(_ movies: [Movie], shares: [SharedFolder], links: [CloudLink]) -> [LibraryVideo] {
         var result = movies.map { movie in
             LibraryVideo(id: "local/" + movie.id, title: movie.title, source: "On device",
@@ -739,6 +772,9 @@ struct AllVideos: View {
     @State private var naming = false
     @State private var name = ""
     @ObservedObject private var vision = VisualIndex.shared
+    @State private var rows = [LibraryVideo]()
+    @State private var playingList = false
+    @State private var loading = true
     @AppStorage("smartRules") private var encoded = Data()
 
     private var rules: [SmartRule] { (try? JSONDecoder().decode([SmartRule].self, from: encoded)) ?? [] }
@@ -748,6 +784,10 @@ struct AllVideos: View {
             Picker("On-device status", selection: $state) {
                 ForEach(["Any status", "Favorites", "Watchlist", "Unwatched", "In progress"], id: \.self) { Text($0) }
             }
+            NavigationLink("TV shows by season") { GuideBrowser(videos: rows, duplicates: false) }
+            NavigationLink("Find duplicates") { GuideBrowser(videos: rows, duplicates: true) }
+            Button("Play filtered videos in order", systemImage: "play.fill") { playingList = true }
+                .disabled(rows.isEmpty || loading)
             Button("Save smart collection") { name = ""; naming = true }
             Button("Clear filters") { state = "Any status"; source = "All"; query = "" }
             ForEach(rules) { rule in
@@ -772,9 +812,8 @@ struct AllVideos: View {
 
     var body: some View {
         let rule = SmartRule(query: query, source: source, state: state)
-        let rows = index.videos(library.movies, shares: shares.items, links: cloud.links).filter { item in
-            rule.includes(item, labels: vision.words[item.movie?.id ?? ""] ?? "")
-        }
+        let key = [String(index.revision), String(library.revision), String(vision.revision), query, source, state,
+                   String(shares.items.hashValue), String(cloud.links.hashValue)]
         VStack(spacing: 8) {
             HStack {
                 TextField("Filter videos", text: $query).textFieldStyle(.roundedBorder).autocorrectionDisabled()
@@ -791,11 +830,12 @@ struct AllVideos: View {
                 Text("Showing last known titles for " + (index.cloudFailures + index.unavailable.map(\.title)).joined(separator: ", "))
                     .font(.caption).foregroundStyle(Cinema.gold).padding(.horizontal)
             }
-            if rows.isEmpty {
+            if loading && rows.isEmpty { ProgressView("Preparing library…").frame(maxHeight: .infinity) }
+            else if rows.isEmpty {
                 ContentUnavailableView(index.running ? "Finding videos…" : "No videos here", systemImage: "film.stack",
                     description: Text("Change the filter or open Sources & imports to add a library."))
             } else {
-                TitleGrid(rows, title: { $0.title }) { video in
+                TitleGrid(rows, title: { $0.title }, location: query.isEmpty ? "all/" + source + state : nil) { video in
                     Button { selected = video } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             LibraryCover(video: video).aspectRatio(0.76, contentMode: .fit).modifier(ArtworkFrame(radius: 15))
@@ -805,7 +845,22 @@ struct AllVideos: View {
                     }.buttonStyle(.plain)
                 }
             }
-        }.sheet(item: $selected) { VideoDestination(video: $0) }
+        }.task(id: key) {
+            loading = true
+            if !query.isEmpty { try? await Task.sleep(for: .milliseconds(130)) }
+            guard !Task.isCancelled else { return }
+            let result = await index.snapshot.filtered(library.movies, shares: shares.items, links: cloud.links,
+                                                        rule: rule, labels: vision.words)
+            guard !Task.isCancelled else { return }
+            rows = result
+            loading = false
+        }
+        .onChange(of: shares.items) { _, _ in rows = [] }
+        .onChange(of: cloud.links) { _, _ in rows = [] }
+        .sheet(item: $selected) { VideoDestination(video: $0) }
+        .fullScreenCover(isPresented: $playingList) {
+            PlaylistScreen(videos: rows, presented: $playingList)
+        }
     }
 }
 
@@ -920,6 +975,10 @@ struct ViewingSettings: View {
     @AppStorage("doubleTapSeek") private var taps = true
     @AppStorage("swipeDismiss") private var swipeDismiss = true
     @AppStorage("swipeVolume") private var swipes = true
+    @AppStorage("brightnessGesture") private var brightness = true
+    @AppStorage("showSkip") private var showSkip = true
+    @AppStorage("frameControls") private var frameControls = true
+    @AppStorage("seekEffects") private var seekEffects = true
     @AppStorage("hideDelay") private var delay = 4
     @AppStorage("captionSize") private var captionSize = 20.0
     @AppStorage("captionTop") private var top = false
@@ -931,6 +990,11 @@ struct ViewingSettings: View {
             Toggle("Lock fullscreen video to landscape on iPhone", isOn: $landscape)
             Toggle("Fill screen (crop edges)", isOn: $fill)
             Toggle("Double-tap to skip or pause", isOn: $taps)
+            Toggle("Show skip buttons", isOn: $showSkip)
+            Toggle("Frame buttons when paused (native)", isOn: $frameControls)
+            Toggle("Animate native skips", isOn: $seekEffects)
+            Toggle("Left of center · swipe for brightness", isOn: $brightness)
+            Text("Swipe up in the center or on the right to browse videos in order. Swipe down on the tray to hide it.").font(.caption)
             Toggle("Left side · swipe for volume", isOn: $swipes)
             Toggle("Right side · swipe down to close", isOn: $swipeDismiss)
             Picker("Hide controls", selection: $delay) {

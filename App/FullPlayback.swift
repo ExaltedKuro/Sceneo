@@ -25,7 +25,31 @@ import Foundation
     private var resumeAfterInterruption = false
     private var activeSession = false
     private static weak var current: FullPlayback?
-    static var isBusy: Bool { current != nil }
+    static var vlcActive = false
+    static var isBusy: Bool { current != nil || vlcActive }
+    private var adaptive: Bool { UserDefaults.standard.object(forKey: "adaptiveBuffer") as? Bool ?? true }
+    private var lastStall = Date.distantPast
+    private var lastAdjustment = Date.distantPast
+
+    func adjustBuffer() {
+        guard adaptive, let network, let item = player.currentItem, let duration, duration > 0,
+              Date().timeIntervalSince(lastAdjustment) >= 5,
+              Date().timeIntervalSince(lastStall) >= 25 else { return }
+        lastAdjustment = Date()
+        let bitrate = Double(network.length) * 8 / duration / 1_000_000
+        let speed = StreamStats.shared.rate
+        if speed > 0 {
+            item.preferredForwardBufferDuration = speed < bitrate * 1.3 ? 18 : (speed < bitrate * 2 ? 9 : 4)
+        }
+    }
+
+    func step(_ count: Int) {
+        guard ready, let item = player.currentItem, pendingPosition == nil,
+              count > 0 ? item.canStepForward : item.canStepBackward else { return }
+        player.pause()
+        finished = false
+        item.step(byCount: count)
+    }
     private var recorded = false
 
     func open(_ movie: Movie, url: URL, library: Library, language: String, subtitleLanguage: String = "",
@@ -45,18 +69,20 @@ import Foundation
         let asset = stream?.asset() ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         if stream != nil {
-            item.preferredForwardBufferDuration = 6
+            item.preferredForwardBufferDuration = adaptive ? 3 : 6
             item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         }
         player.replaceCurrentItem(with: item)
         observe(item)
         do {
+            async let loadedDuration = asset.load(.duration)
+            async let loadedAudio = asset.loadMediaSelectionGroup(for: .audible)
             guard try await asset.load(.isPlayable) else {
                 if player.currentItem === item { fail("This format cannot be played by the native player.") }
                 return
             }
-            let duration = try await asset.load(.duration)
-            let audio = try? await asset.loadMediaSelectionGroup(for: .audible)
+            let duration = try await loadedDuration
+            let audio = try? await loadedAudio
             guard !Task.isCancelled, player.currentItem === item, failure == nil else { return }
             if let audio {
                 group = audio
@@ -233,6 +259,9 @@ import Foundation
         }
         listen(.AVPlayerItemPlaybackStalled, object: item) { model, _ in
             guard model.network != nil, model.ready, model.pendingPosition == nil else { return }
+            StreamStats.shared.stalled()
+            model.lastStall = Date()
+            guard model.adaptive else { return }
             item.preferredForwardBufferDuration = min(24, item.preferredForwardBufferDuration + 6)
         }
         listen(.AVPlayerItemDidPlayToEndTime, object: item) { model, _ in

@@ -9,6 +9,7 @@ struct SharedFolder: Codable, Identifiable, Hashable {
     let encrypted: Bool
     let needsLogin: Bool
     let remembered: Bool
+    var cacheID: UUID? = nil
 
     var kind: SourceKind { root.scheme?.lowercased() == "https" ? .dav : .smb }
     var title: String { label.isEmpty ? root.lastPathComponent : label }
@@ -109,7 +110,7 @@ enum ShareError: LocalizedError {
         let id = old?.id ?? UUID()
         let saveLogin = remember && !user.isEmpty
         let share = SharedFolder(id: id, root: root, label: label.trimmingCharacters(in: .whitespacesAndNewlines),
-                                 encrypted: encrypted, needsLogin: !user.isEmpty, remembered: saveLogin)
+                                 encrypted: encrypted, needsLogin: !user.isEmpty, remembered: saveLogin, cacheID: UUID())
         if saveLogin {
             let login = ShareLogin(root: root, user: user, password: password, encrypted: encrypted)
             try ShareKeychain.replace(login, id: id)
@@ -136,6 +137,7 @@ enum ShareError: LocalizedError {
             }
             try write(allLocations.filter { $0.id != share.id })
             WatchHistory.shared.remove(share: share.id)
+            Task { await FolderCache.shared.remove(share.id) }
             Task { await Stills.shared.clear(root: share.root) }
         } catch { self.error = "Unable to remove this library. Close its player and retry." }
     }

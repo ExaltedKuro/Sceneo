@@ -66,6 +66,8 @@ enum Analyzer {
     private var analysis: Task<Void, Never>?
     private var status: NSKeyValueObservation?
     private var end: NSObjectProtocol?
+    private var remaining = [PreviewSegment]()
+    private(set) var clipNumber = 0
 
     func toggleMute(_ token: UUID) {
         guard owner == token, let player else { return }
@@ -80,6 +82,8 @@ enum Analyzer {
         status = nil
         if let end { NotificationCenter.default.removeObserver(end) }
         end = nil
+        remaining = []
+        clipNumber = 0
         player?.pause()
         player = nil
         network?.cancel()
@@ -105,11 +109,16 @@ enum Analyzer {
             let profile = AnalysisProfile(rawValue: defaults.string(forKey: "profile") ?? "") ?? .automatic
             let mode = profile.mode(for: title)
             let seconds = defaults.integer(forKey: "previewLength")
-            let limit = [10, 20, 30, 60].contains(seconds) ? seconds : 20
+            let limit = [10, 20, 30].contains(seconds) ? seconds : 30
             let version = 2000 + mode * 100 + limit
             var segment: PreviewSegment?
-            if !refresh { segment = try? catalog?.cached(id: id, version: version) }
-            if segment == nil {
+            var clips = [PreviewSegment]()
+            let montage = defaults.object(forKey: "threePartPreview") as? Bool ?? true
+            if montage, let duration = await source.runtime() {
+                clips = PreviewSegment.montage(duration: duration)
+                segment = clips.first
+            } else if !refresh { segment = try? catalog?.cached(id: id, version: version) }
+            if segment == nil && !montage {
                 segment = try? await Analyzer.best(in: asset, remote: lightweight || remote != nil, limit: Double(limit), mode: mode)
                 if let segment, !Task.isCancelled {
                     try? catalog?.cache(segment, id: id, version: version)
@@ -118,6 +127,8 @@ enum Analyzer {
             guard !Task.isCancelled, let self, self.owner == token else { return }
             self.selecting = false
             guard let segment else { self.message = "No preview available"; return }
+            self.remaining = Array(clips.dropFirst())
+            self.clipNumber = 1
             let item = AVPlayerItem(asset: asset)
             if remote != nil { item.preferredForwardBufferDuration = 2 }
             item.forwardPlaybackEndTime = CMTime(seconds: segment.start + segment.length, preferredTimescale: 600)
@@ -126,7 +137,7 @@ enum Analyzer {
             self.player = video
             self.end = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                 object: item, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.finish(token, video, "Preview finished") }
+                Task { @MainActor in await self?.advance(token, video) }
             }
             self.status = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 if item.status == .failed {
@@ -138,6 +149,19 @@ enum Analyzer {
             guard !Task.isCancelled, self.player === video else { return }
             if ready { video.play() } else { self.finish(token, video, "Preview unavailable") }
         }
+    }
+
+    private func advance(_ token: UUID, _ video: AVPlayer) async {
+        guard player === video, owner == token, let item = video.currentItem else { return }
+        guard !remaining.isEmpty else { finish(token, video, "Preview finished"); return }
+        let next = remaining.removeFirst()
+        item.forwardPlaybackEndTime = CMTime(seconds: next.start + next.length, preferredTimescale: 600)
+        let ready = await video.seek(to: CMTime(seconds: next.start, preferredTimescale: 600),
+                                     toleranceBefore: .zero, toleranceAfter: .zero)
+        guard owner == token, player === video else { return }
+        guard ready else { finish(token, video, "Preview unavailable"); return }
+        clipNumber += 1
+        video.play()
     }
 
     private func finish(_ token: UUID, _ video: AVPlayer, _ text: String) {
@@ -213,7 +237,7 @@ struct PreviewSurface: UIViewRepresentable {
             guard let self else { return }
             defer { if epoch == token { job = nil } }
             while !Task.isCancelled && epoch == token {
-                try? await Task.sleep(for: .milliseconds(stream == nil ? 35 : 85))
+                try? await Task.sleep(for: .milliseconds(stream == nil ? 16 : 48))
                 guard !Task.isCancelled, epoch == token, let time = wanted else { break }
                 wanted = nil
                 let result = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600))
@@ -260,6 +284,13 @@ struct FullPlayer: View {
     @Environment(\.scenePhase) var phase
     @StateObject private var session = FullPlayback()
     @AppStorage("audioLanguage") private var language = ""
+    @AppStorage("showSkip") private var showSkip = true
+    @Environment(\.showVideos) private var showVideos
+    @AppStorage("frameControls") private var frameControls = true
+    @AppStorage("seekEffects") private var seekEffects = true
+    @State private var flash: Int = 0
+    @State private var pulse = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("skipSeconds") private var skip = 15
     @State private var attempt = 0
     @State private var audioOptions = false
@@ -366,6 +397,10 @@ struct FullPlayer: View {
     private func jump(_ delta: Int) {
         interaction = Date()
         session.skip(by: Double(delta))
+        if seekEffects {
+            flash = delta
+            pulse &+= 1
+        }
         if let target = session.pendingPosition { elapsed = target }
         notice = (delta > 0 ? "+" : "") + "\(delta)s"
 
@@ -393,15 +428,23 @@ struct FullPlayer: View {
     }
 
     private var transport: some View {
-        HStack(spacing: 44) {
-            skipButton(-skip)
+        HStack(spacing: frameControls && !playing ? 14 : 44) {
+            if showSkip { skipButton(-skip) }
+            if frameControls && !playing {
+                Button("Previous frame", systemImage: "backward.frame.fill") { session.step(-1); interaction = Date() }
+                    .labelStyle(.iconOnly).disabled(session.player.currentItem?.canStepBackward != true)
+            }
             Button(action: toggle) {
                 Image(systemName: session.finished ? "arrow.counterclockwise" : (playing ? "pause.fill" : "play.fill"))
                     .font(.title.bold()).frame(width: 68, height: 68)
                     .background(Cinema.velvet, in: Circle())
                     .overlay { Circle().stroke(.white.opacity(0.28)) }
             }.accessibilityLabel(session.finished ? "Replay" : (playing ? "Pause" : "Play"))
-            skipButton(skip)
+            if frameControls && !playing {
+                Button("Next frame", systemImage: "forward.frame.fill") { session.step(1); interaction = Date() }
+                    .labelStyle(.iconOnly).disabled(session.player.currentItem?.canStepForward != true)
+            }
+            if showSkip { skipButton(skip) }
         }.font(.title2.bold()).foregroundStyle(.white).shadow(radius: 5)
     }
 
@@ -471,6 +514,7 @@ struct FullPlayer: View {
         VStack(spacing: 0) {
             HStack {
                 PlayerClose(close: close)
+                if let showVideos { Button("Videos", systemImage: "rectangle.stack", action: showVideos).labelStyle(.iconOnly) }
                 Text(movie.title).font(.system(.headline, design: .rounded)).lineLimit(1)
                 Spacer()
                 Menu {
@@ -558,6 +602,19 @@ struct FullPlayer: View {
                         Spacer()
                     }.padding()
                 } else if visible || !session.ready || voiceOver { chrome }
+                if flash != 0 && !reduceMotion {
+                    HStack {
+                        if flash > 0 { Spacer() }
+                        Image(systemName: flash > 0 ? "forward.fill" : "backward.fill")
+                            .font(.title).padding(30).background(Cinema.purple.opacity(0.6), in: Circle())
+                        if flash < 0 { Spacer() }
+                    }.padding(.horizontal, 36).allowsHitTesting(false)
+                    .task(id: pulse) {
+                        do { try await Task.sleep(for: .milliseconds(330)) } catch { return }
+                        withAnimation(.easeOut(duration: 0.18)) { flash = 0 }
+                    }
+                    .transition(.scale.combined(with: .opacity))
+                }
                 if !notice.isEmpty {
                     Text(notice).allowsHitTesting(false).bold().padding(12).background(.ultraThinMaterial, in: Capsule())
                         .offset(y: -62).allowsHitTesting(false)
@@ -592,6 +649,7 @@ struct FullPlayer: View {
                     let range = ranges.map { $0.timeRangeValue }.first { $0.start.seconds <= time && $0.end.seconds >= time }
                     buffered = min(1, max(0, (range?.end.seconds ?? time) / duration))
                 }
+                session.adjustBuffer()
                 playing = session.player.rate != 0
                 let idle = Date().timeIntervalSince(interaction)
                 if idle > 0.85 && !notice.isEmpty { notice = "" }

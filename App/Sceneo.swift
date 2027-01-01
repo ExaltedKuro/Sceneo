@@ -2,7 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor final class Library: ObservableObject {
-    @Published var movies = [Movie]()
+    private(set) var revision = 0
+    @Published var movies = [Movie]() { didSet { revision &+= 1 } }
     @Published var error: String?
     @Published var importing = false
     #if SCENEO_SMOKE && targetEnvironment(simulator)
@@ -91,6 +92,7 @@ import UniformTypeIdentifiers
         do {
             try catalog.removeCopy(movie.id)
             WatchHistory.shared.remove(local: movie.id)
+            Task { await Stills.shared.removeLocal(movie.id) }
             movies.removeAll { $0.id == movie.id }
             cleanRemovedFiles()
         } catch { self.error = "Could not remove this movie." }
@@ -183,6 +185,7 @@ import UniformTypeIdentifiers
     @StateObject private var library: Library
     @StateObject private var downloads: OfflineStore
     init() {
+        _ = PreviewNetwork.shared
         let local = Library()
         SyncEngine.shared.register(local)
         _library = StateObject(wrappedValue: local)
@@ -193,6 +196,7 @@ import UniformTypeIdentifiers
         WindowGroup {
             PrivateScene {
             Root().environment(\.previewRevision, index.previewRevision).environmentObject(downloads).environmentObject(cloud).environmentObject(saved).environmentObject(index).environmentObject(shares).environmentObject(library).environmentObject(preview)
+                .overlay { ExperienceOverlay() }
                 .preferredColorScheme(.dark).tint(Cinema.lilac)
                 .task(id: shares.items) { await saved.reload(shares.items) }
                 #if SCENEO_SMOKE && targetEnvironment(simulator)
@@ -260,7 +264,8 @@ struct Root: View {
     @AppStorage("autoplayNext") private var autoplay = false
     @AppStorage("skipSeconds") private var skipSeconds = 15
     @AppStorage("profile") private var profile = AnalysisProfile.automatic.rawValue
-    @AppStorage("previewLength") private var length = 20
+    @AppStorage("previewLength") private var length = 30
+    @AppStorage("threePartPreview") private var montage = true
     @EnvironmentObject private var index: MediaIndex
     @AppStorage("autoArtwork") private var autoArtwork = true
     @AppStorage("libraryFilter") private var filter = "All"
@@ -284,7 +289,7 @@ struct Root: View {
     @State private var addAfterSources = false
 
     private var libraryPage: some View {
-        let visible = filtered
+        let visible = unified ? [] : filtered
         return VStack(spacing: 0) {
             Picker("Library", selection: $unified) {
                 Text("All videos").tag(true)
@@ -313,7 +318,7 @@ struct Root: View {
                 if visible.isEmpty {
                     ContentUnavailableView("No matching videos", systemImage: "film")
                 } else {
-                    TitleGrid(visible, title: { $0.title }) { movie in
+                    TitleGrid(visible, title: { $0.title }, location: "device/" + filter + collection) { movie in
                         NavigationLink { Details(id: movie.id) } label: {
                             GalleryTile(title: movie.title, icon: nil, url: library.url(movie), favorite: movie.favorite)
                         }
@@ -458,15 +463,23 @@ struct Root: View {
                                 ForEach([5,10,15,30,60], id: \.self) { Text("\($0) seconds").tag($0) }
                             }
                         }
+                        NavigationLink { ResourcePanel() } label: {
+                            Label("Performance & storage", systemImage: "gauge.with.dots.needle.67percent")
+                        }
                         PrivacySettings()
                         NavigationLink("Visual search & device transfer") { DeviceTools() }
                         ViewingSettings()
                         Toggle("Automatic muted previews", isOn: $automatic)
-                        Picker("Preview length", selection: $length) {
-                            ForEach([10, 20, 30, 60], id: \.self) { Text("\($0) seconds").tag($0) }
-                        }
-                        Picker("Scene ranking", selection: $profile) {
-                            ForEach(AnalysisProfile.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+                        Toggle("Three-part previews", isOn: $montage)
+                        if montage {
+                            Text("Three clips of up to 10 seconds each. Sceneo leaves 10% at each end, capped at two minutes.").font(.caption)
+                        } else {
+                            Picker("Single scene length", selection: $length) {
+                                ForEach([10, 20, 30], id: \.self) { Text("\($0) seconds").tag($0) }
+                            }
+                            Picker("Scene ranking", selection: $profile) {
+                                ForEach(AnalysisProfile.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+                            }
                         }
                         Text("Scene selection runs on this device. Imported videos are copied into Sceneo and excluded from device backups.")
                     }.scrollContentBackground(.hidden).background { NightBackdrop() }
@@ -593,7 +606,7 @@ struct Details: View {
                     let revision = String(id.dropFirst(stream.source.absoluteString.count))
                     let entry = NetworkEntry(url: stream.source, folder: false, revision: revision)
                     still = await Stills.shared.savedImage(entry, root: stream.root)
-                }
+                } else if external == nil { still = await Stills.shared.frame(url) }
             }
     }
 
@@ -703,6 +716,7 @@ struct Details: View {
                             .font(.subheadline).foregroundStyle(Cinema.silver)
                     }
                     playbackAction(movie)
+                    MediaFacts(title: movie.title, url: url, stream: stream)
                     if let stream { OfflineAction(stream: stream) }
                     else if let external { CloudCopy(url: external) }
                     if !temporary { options(movie) }
@@ -727,7 +741,10 @@ struct Details: View {
                     }
                 }.frame(maxWidth: 760).padding(18).frame(maxWidth: .infinity)
             }
-            .background { NightBackdrop() }
+            .background {
+                NightBackdrop()
+                if let still { Image(decorative: still, scale: 1).resizable().scaledToFill().blur(radius: 40).opacity(0.23).allowsHitTesting(false) }
+            }.clipped()
             .navigationBarTitleDisplayMode(.inline)
             .swipeBack(enabled: !playing && !organizing) { dismiss() }
             .task(id: id) {

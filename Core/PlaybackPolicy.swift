@@ -2,6 +2,10 @@ import Foundation
 import CoreGraphics
 
 enum PlaybackPolicy {
+    static func queueSwipe(dx: CGFloat, dy: CGFloat) -> Bool {
+        dy <= -58 && -dy > abs(dx) * 1.5
+    }
+
     static func dismissSwipe(start: CGFloat, width: CGFloat, dx: CGFloat, dy: CGFloat) -> Bool {
         width > 0 && start >= width / 2 && dy >= 82 && dy > abs(dx) * 1.65
     }
