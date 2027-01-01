@@ -676,6 +676,10 @@ struct FullPlayer: View {
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.orientations(for: window)
+    }
+
+    static func orientations(for window: UIWindow?) -> UIInterfaceOrientationMask {
         guard UIDevice.current.userInterfaceIdiom == .phone else { return .all }
         if let player = Self.playerWindow, window == nil || window === player { return .landscape }
         return .allButUpsideDown
@@ -720,6 +724,12 @@ struct PlayerOrientation: UIViewRepresentable {
             guard let host else { return }
             DispatchQueue.main.async { [weak host] in
                 guard let host, PlaybackOrientationDelegate.owner == nil else { return }
+                let transition = host.rootViewController?.presentedViewController?.transitionCoordinator
+                    ?? host.rootViewController?.transitionCoordinator
+                if let transition, transition.animate(alongsideTransition: nil, completion: { [weak host] _ in
+                    guard let host, PlaybackOrientationDelegate.owner == nil else { return }
+                    PlaybackOrientationDelegate.request(.portrait, in: host)
+                }) { return }
                 PlaybackOrientationDelegate.request(.portrait, in: host)
             }
         }

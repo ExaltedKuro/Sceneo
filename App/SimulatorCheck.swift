@@ -8,27 +8,42 @@ import UniformTypeIdentifiers
 import Foundation
 
 @MainActor enum SimulatorCheck {
-    private static func checkOrientation() async throws -> Bool {
+    private final class PlayerSize {
+        var value = CGSize.zero
+    }
+
+    private static func checkOrientation() async throws -> String? {
         guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow else {
-            return false
+            return "missing simulator window"
         }
-        let anchor = PlayerOrientation.Anchor()
-        anchor.enabled = true
-        window.addSubview(anchor)
-        defer { anchor.restore(); anchor.removeFromSuperview() }
-        guard UIDevice.current.userInterfaceIdiom == .phone else {
-            return PlaybackOrientationDelegate.playerWindow == nil
+        let size = PlayerSize()
+        let probe = GeometryReader { proxy in
+            Color.black.onChange(of: proxy.size, initial: true) { _, value in size.value = value }
+        }.modifier(FullscreenOrientation())
+        let host = UIHostingController(rootView: AnyView(probe))
+        host.view.frame = window.bounds
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        window.addSubview(host.view)
+        defer { host.view.removeFromSuperview() }
+        try await Task.sleep(for: .seconds(1))
+        // UIApplication's supportedInterfaceOrientations(for:) reads plist defaults.
+        // Check the actual delegate policy and the space given to player content.
+        if UIDevice.current.userInterfaceIdiom != .phone {
+            return PlaybackOrientationDelegate.playerWindow == nil ? nil : "iPad unexpectedly locked"
         }
-        guard PlaybackOrientationDelegate.playerWindow === window,
-              UIApplication.shared.supportedInterfaceOrientations(for: window) == .landscape else { return false }
-        try await Task.sleep(for: .milliseconds(750))
-        anchor.restore()
-        for _ in 0..<40 {
+        guard PlaybackOrientationDelegate.orientations(for: window) == .landscape else {
+            return "iPhone fullscreen orientation policy"
+        }
+        guard size.value.width > size.value.height, size.value.height > 0 else {
+            return "iPhone fullscreen layout"
+        }
+        host.rootView = AnyView(Color.clear)
+        for _ in 0..<60 {
             try await Task.sleep(for: .milliseconds(100))
             if window.bounds.height > window.bounds.width,
-               UIApplication.shared.supportedInterfaceOrientations(for: window).contains(.portrait) { return true }
+               PlaybackOrientationDelegate.orientations(for: window).contains(.portrait) { return nil }
         }
-        return false
+        return PlaybackOrientationDelegate.owner == nil ? "portrait geometry after exit" : "orientation lock cleanup"
     }
 
     // The hosted simulator has only the test movies and its disposable share.
@@ -158,7 +173,7 @@ import Foundation
             await capture("Welcome")
             captureIndex()
             stage = "iPhone landscape playback and portrait restoration"
-            guard try await checkOrientation() else { return }
+            if let failure = try await checkOrientation() { stage = failure; return }
             stage = "Files bookmarks, browsing, movie resume and removal"
             guard let cloudFixture = Bundle.main.url(forResource: "playback", withExtension: "mp4"),
                   try await checkCloud(cloudFixture) else { return }
