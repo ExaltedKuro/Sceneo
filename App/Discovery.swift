@@ -285,6 +285,23 @@ struct PreviewBatchButton: View {
     private var cloud: [CloudLink] = []
     private var retained = [UUID: NetworkConnection]()
     func server(_ id: UUID) -> NetworkConnection? { sessions[id]?.server ?? retained[id] }
+
+    func reusableServer(for folder: SharedFolder) -> NetworkConnection? {
+        guard folder.remembered || !folder.needsLogin,
+              let server = server(folder.id), server.root == folder.root else { return nil }
+        return server
+    }
+
+    private func retain(_ server: NetworkConnection, for folder: SharedFolder) {
+        guard folder.remembered || !folder.needsLogin else {
+            retained[folder.id] = nil
+            return
+        }
+        if retained[folder.id] == nil, retained.count >= 3, let old = retained.keys.first {
+            retained[old] = nil
+        }
+        retained[folder.id] = server
+    }
     @Published private(set) var imports = [String: Date]()
     func trackImports(_ ids: [String]) async {
         let local = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
@@ -355,6 +372,7 @@ struct PreviewBatchButton: View {
 
     func opened(_ folder: SharedFolder, server: NetworkConnection) {
         sessions[folder.id] = WeakSession(server)
+        retain(server, for: folder)
         indexed.remove(folder.id)
         unavailable.removeAll { $0.id == folder.id }
     }
@@ -525,8 +543,7 @@ struct PreviewBatchButton: View {
                         }
                         let snapshot = try await IndexDisk.shared.commit(paths, id: folder.id)
                         guard generation == token else { return }
-                        if retained.count >= 3, let oldest = retained.keys.first { retained[oldest] = nil }
-                        retained[folder.id] = server
+                        if sessions[folder.id]?.server == nil { retain(server, for: folder) }
                         rows[folder.id] = snapshot
                         hits.removeAll { $0.share.id == folder.id }
                         hits.append(contentsOf: batch)

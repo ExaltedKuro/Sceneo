@@ -91,6 +91,21 @@ final class OriginOnly: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 }
 
 final class NetworkConnection {
+    // Keep listings scoped to this authenticated connection. Scans and explicit
+    // refreshes always read the server and warm the same cache for navigation.
+    private final class Listing {
+        let rows: [NetworkEntry]
+        let readAt = ContinuousClock.now
+        init(_ rows: [NetworkEntry]) { self.rows = rows }
+    }
+    private let listings = NSCache<NSURL, Listing>()
+
+    func recentListing(_ url: URL, now: ContinuousClock.Instant = .now) -> [NetworkEntry]? {
+        guard let listing = listings.object(forKey: url as NSURL),
+              listing.readAt.duration(to: now) < .seconds(15) else { return nil }
+        return listing.rows
+    }
+
     let root: URL
     let kind: SourceKind
     private let smb: SMB2Manager?
@@ -104,6 +119,8 @@ final class NetworkConnection {
         let url = try NetworkPolicy.endpoint(address, kind: kind, allowHTTP: allowHTTP, hasCredentials: !user.isEmpty)
         root = url
         self.kind = kind
+        listings.countLimit = 48
+        listings.totalCostLimit = 20_000
         let config = URLSessionConfiguration.ephemeral
         config.urlCredentialStorage = nil
         config.urlCache = nil
@@ -147,6 +164,18 @@ final class NetworkConnection {
 
     func list(_ url: URL) async throws -> [NetworkEntry] {
         try check(url)
+        do {
+            let rows = try await readDirectory(url)
+            try Task.checkCancellation()
+            listings.setObject(Listing(rows), forKey: url as NSURL, cost: max(1, rows.count))
+            return rows
+        } catch {
+            if !Task.isCancelled { listings.removeObject(forKey: url as NSURL) }
+            throw error
+        }
+    }
+
+    private func readDirectory(_ url: URL) async throws -> [NetworkEntry] {
         if let smb {
             let entries = try await smb.contentsOfDirectory(atPath: smbPath(url))
             return entries.compactMap { row -> NetworkEntry? in

@@ -94,6 +94,20 @@ import AVFoundation
                             errors.append(stage); continue
                         }
                         url = file.url
+                        stage = "SMB folder navigation cache"
+                        let other = try NetworkConnection(address: address, kind: kind)
+                        guard server.recentListing(server.root) == rows,
+                              server.recentListing(folder.url)?.first == file,
+                              server.recentListing(folder.url, now: .now.advanced(by: .seconds(16))) == nil,
+                              other.recentListing(server.root) == nil else { errors.append(stage); continue }
+                        stage = "SMB saved session reuse"
+                        let browser = MediaIndex()
+                        browser.opened(share, server: server)
+                        guard browser.reusableServer(for: share) == nil else { errors.append(stage); continue }
+                        let remembered = SharedFolder(id: share.id, root: share.root, label: share.label,
+                                                      encrypted: true, needsLogin: true, remembered: true)
+                        browser.opened(remembered, server: server)
+                        guard browser.reusableServer(for: remembered) === server else { errors.append(stage); continue }
                     } else if kind != .direct {
                         stage = "HTTPS WebDAV library restore"
                         let web = try store.save(root: server.root, label: "Cloud", encrypted: true,

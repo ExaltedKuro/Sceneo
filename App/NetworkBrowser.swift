@@ -42,6 +42,8 @@ struct NetworkBrowser: View {
     @State private var active: StreamSelection?
     @State private var error: String?
     @State private var operation: Task<Void, Never>?
+    @State private var showProgress = false
+    @State private var loadingSaved = false
     @State private var generation = UUID()
     @State private var ids = [URL: String]()
 
@@ -159,7 +161,9 @@ struct NetworkBrowser: View {
                     ProgressView(downloads.title, value: downloads.fraction).padding(.horizontal)
                     if downloads.cancellable { Button("Stop download") { downloads.cancel() } }
                 } else if !downloads.message.isEmpty { Text(downloads.message).font(.caption) }
-                if let connection { gallery(connection) } else { setup }
+                if let connection { gallery(connection) }
+                else if saved != nil && (!started || loadingSaved) { NightBackdrop() }
+                else { setup }
             }
             .id(folders.last)
             .folderStage(motion, enabled: operation == nil && active == nil && connection != nil) {
@@ -175,12 +179,14 @@ struct NetworkBrowser: View {
                 _ = await Stills.shared.prepare(entries, using: connection)
             }
             .disabled(operation != nil)
-            .overlay {
-                if operation != nil {
-                    VStack(spacing: 14) {
-                        ProgressView("Connecting…")
+            .overlay(alignment: .top) {
+                if showProgress {
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        Text(connection == nil ? "Connecting…" : "Loading…")
                         Button("Cancel") { cancel() }
-                    }.padding(28).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule()).padding(.top, 6)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -188,16 +194,20 @@ struct NetworkBrowser: View {
             .task {
                 guard !started, let saved else { return }
                 started = true
+                loadingSaved = true
                 label = saved.label
                 address = saved.root.absoluteString
                 encrypted = saved.encrypted
                 remember = saved.remembered
                 if saved.needsLogin {
-                    guard let login = await shares.login(saved), !Task.isCancelled else { return }
+                    guard let login = await shares.login(saved), !Task.isCancelled else {
+                        loadingSaved = false
+                        return
+                    }
                     user = login.user
                     password = login.password
                 }
-                connect(restoring: true)
+                connect(restoring: true, reuse: index.reusableServer(for: saved))
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -264,6 +274,8 @@ struct NetworkBrowser: View {
         generation = UUID()
         operation?.cancel()
         operation = nil
+        showProgress = false
+        loadingSaved = false
     }
 
     private func reset() {
@@ -284,12 +296,24 @@ struct NetworkBrowser: View {
         error = nil
     }
 
-    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+    private func perform(restoring: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
         cancel()
         error = nil
+        loadingSaved = restoring
         let key = generation
         operation = Task { @MainActor in
-            defer { if generation == key { operation = nil } }
+            let indicator = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(400))
+                if !Task.isCancelled && generation == key { showProgress = true }
+            }
+            defer {
+                indicator.cancel()
+                if generation == key {
+                    operation = nil
+                    loadingSaved = false
+                    showProgress = false
+                }
+            }
             do { try await work() }
             catch {
                 guard generation == key, !Task.isCancelled else { return }
@@ -298,11 +322,17 @@ struct NetworkBrowser: View {
         }
     }
 
-    private func connect(restoring: Bool = false) {
-        perform {
-            let server = try NetworkConnection(address: address, kind: kind, user: user,
-                                               password: password, allowHTTP: allowHTTP)
-            try await server.connect(encrypted: encrypted)
+    private func newConnection() async throws -> NetworkConnection {
+        let server = try NetworkConnection(address: address, kind: kind, user: user,
+                                           password: password, allowHTTP: allowHTTP)
+        try await server.connect(encrypted: encrypted)
+        return server
+    }
+
+    private func connect(restoring: Bool = false, reuse: NetworkConnection? = nil) {
+        perform(restoring: restoring) {
+            var server: NetworkConnection
+            if let reuse { server = reuse } else { server = try await newConnection() }
             try Task.checkCancellation()
             if kind == .direct {
                 try await open(server, server.root)
@@ -316,8 +346,20 @@ struct NetworkBrowser: View {
                     }
                 }
                 let items: [NetworkEntry]
-                do { items = try await server.list(stack.last ?? server.root) }
-                catch {
+                let directory = stack.last ?? server.root
+                do {
+                    if let cached = server.recentListing(directory) {
+                        items = cached
+                    } else {
+                        do { items = try await server.list(directory) }
+                        catch {
+                            // A retained SMB socket can expire while the phone sleeps.
+                            guard reuse != nil, kind == .smb, !Task.isCancelled else { throw error }
+                            server = try await newConnection()
+                            items = try await server.list(directory)
+                        }
+                    }
+                } catch {
                     guard stack.count > 1, !Task.isCancelled else { throw error }
                     stack = [server.root]
                     items = try await server.list(server.root)
@@ -336,9 +378,11 @@ struct NetworkBrowser: View {
                 folders = stack
                 password = ""
                 if let share {
-                    index.opened(share, server: server)
-                    if autoArtwork && share.kind == .smb {
-                        index.refreshSMB(shares, ids: [share.id])
+                    if server !== reuse {
+                        index.opened(share, server: server)
+                        if autoArtwork && share.kind == .smb {
+                            index.refreshSMB(shares, ids: [share.id])
+                        }
                     }
                     onFolder(share, stack)
                 }
@@ -351,24 +395,35 @@ struct NetworkBrowser: View {
     }
 
     private func browse(_ server: NetworkConnection, _ url: URL, up: Bool = false) {
+        // The Refresh menu passes the current URL and always bypasses the cache.
+        if url != folders.last, let cached = server.recentListing(url) {
+            cancel()
+            error = nil
+            showFolder(server, url, items: cached, up: up)
+            return
+        }
         perform {
             let items = try await server.list(url)
             try Task.checkCancellation()
-            entries = items
-            if url != folders.last {
-                if up {
-                    search = motion.leave(folders.removeLast().absoluteString)
-                } else {
-                    motion.enter(url.absoluteString, title: url.lastPathComponent, filter: search)
-                    search = ""
-                    var path = [server.root]
-                    for component in url.pathComponents.dropFirst(server.root.pathComponents.count) {
-                        if let parent = path.last { path.append(parent.appendingPathComponent(component, isDirectory: true)) }
-                    }
-                    folders = path
+            showFolder(server, url, items: items, up: up)
+        }
+    }
+
+    private func showFolder(_ server: NetworkConnection, _ url: URL, items: [NetworkEntry], up: Bool) {
+        entries = items
+        if url != folders.last {
+            if up {
+                search = motion.leave(folders.removeLast().absoluteString)
+            } else {
+                motion.enter(url.absoluteString, title: url.lastPathComponent, filter: search)
+                search = ""
+                var path = [server.root]
+                for component in url.pathComponents.dropFirst(server.root.pathComponents.count) {
+                    if let parent = path.last { path.append(parent.appendingPathComponent(component, isDirectory: true)) }
                 }
-                if let share { onFolder(share, folders) }
+                folders = path
             }
+            if let share { onFolder(share, folders) }
         }
     }
 
