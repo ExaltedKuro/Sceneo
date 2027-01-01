@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import MediaPlayer
 import VLCKit
 
 @MainActor final class FloatingPlayer: NSObject, ObservableObject, @preconcurrency AVPictureInPictureControllerDelegate {
@@ -47,6 +48,8 @@ struct PlayQueue {
     private(set) var urls: [URL]
     var titles = [URL: String]()
     var artwork = [URL: URL]()
+    var poster: ((URL) -> URL?)? = nil
+    var makePreview: (@MainActor (URL) async -> CGImage?)? = nil
     var directoryRoot: URL?
     var entries = [URL: NetworkEntry]()
     let load: @MainActor (URL) async throws -> PlayItem
@@ -106,8 +109,8 @@ struct PlayQueue {
         return urls[i + 1]
     }
 
-    @MainActor static func device(_ library: Library) -> PlayQueue {
-        let movies = library.movies.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    @MainActor static func device(_ library: Library, order: [Int]? = nil) -> PlayQueue {
+        let movies = order?.map { library.movies[$0] } ?? library.movies.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         var queue = PlayQueue([]) { url in
             guard let movie = library.movies.first(where: { $0.id == url.lastPathComponent }) else { throw NetworkProblem.changed }
             return PlayItem(movie: movie, library: library, url: url)
@@ -130,17 +133,59 @@ struct PlayerClose: View {
     }
 }
 
+// Route explicit drags through the system volume control. AVAudioSession's
+// outputVolume is read-only and follows hardware buttons and route changes.
+@MainActor final class DeviceVolume: ObservableObject {
+    let control = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 180, height: 36))
+    @Published private(set) var showing = false
+    @Published private(set) var value = AVAudioSession.sharedInstance().outputVolume
+    private var observation: NSKeyValueObservation?
+    private var hide: Task<Void, Never>?
+    private var slider: UISlider? { control.subviews.compactMap { $0 as? UISlider }.first }
+    init() {
+        control.showsVolumeSlider = true
+        observation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let current = change.newValue else { return }
+            Task { @MainActor in
+                self?.value = current
+                self?.reveal()
+            }
+        }
+    }
+    private func reveal() {
+        showing = true
+        hide?.cancel()
+        hide = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1150)) } catch { return }
+            self?.showing = false
+        }
+    }
+    func adjust(_ target: Float) {
+        reveal()
+        guard let slider, slider.isEnabled else { return }
+        slider.setValue(min(1, max(0, target)), animated: false)
+        slider.sendActions(for: .valueChanged)
+    }
+    func commit() { slider?.sendActions(for: .touchUpInside) }
+}
+
+struct SystemVolumeControl: UIViewRepresentable {
+    let control: MPVolumeView
+    func makeUIView(context: Context) -> MPVolumeView { control }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+
 // Attach to the empty video surface, behind the timeline, buttons and menus.
 struct PlayerSwipes: ViewModifier {
     let width: CGFloat
-    let level: () -> Float
-    let change: (Float) -> Void
+    @StateObject private var device = DeviceVolume()
+    let unmute: () -> Void
     let close: () -> Void
     @Environment(\.showVideos) private var showVideos
     @AppStorage("swipeVolume") private var volume = true
     @AppStorage("swipeDismiss") private var exit = true
     @GestureState private var initial: Float?
-    @AppStorage("brightnessGesture") private var brightness = true
+    @AppStorage("brightnessGesture") private var brightness = false
     @GestureState private var initialBrightness: CGFloat?
     @State private var levelText = ""
     private func center(_ x: CGFloat) -> Bool {
@@ -149,7 +194,7 @@ struct PlayerSwipes: ViewModifier {
 
     func body(content: Content) -> some View {
         content.simultaneousGesture(DragGesture(minimumDistance: 14)
-            .updating($initial) { _, value, _ in if value == nil { value = level() } }
+            .updating($initial) { _, value, _ in if value == nil { value = AVAudioSession.sharedInstance().outputVolume } }
             .updating($initialBrightness) { _, value, _ in if value == nil { value = UIScreen.main.brightness } }
             .onChanged { event in
                 let delta = event.translation
@@ -160,14 +205,25 @@ struct PlayerSwipes: ViewModifier {
                     return
                 }
                 guard volume, event.startLocation.x < (brightness ? width * 0.28 : width / 2), abs(delta.height) > abs(delta.width) * 1.3 else { return }
-                change(min(1, max(0, (initial ?? level()) - Float(delta.height / 240))))
+                unmute()
+                device.adjust((initial ?? AVAudioSession.sharedInstance().outputVolume) - Float(delta.height / 260))
             }.onEnded { event in
                 levelText = ""
+                if volume && event.startLocation.x < (brightness ? width * 0.28 : width / 2), abs(event.translation.height) > abs(event.translation.width) * 1.3 { device.commit() }
                 if event.startLocation.x >= (brightness ? width * 0.43 : width / 2),
                    PlaybackPolicy.queueSwipe(dx: event.translation.width, dy: event.translation.height) { showVideos?(); return }
                 if exit && !center(event.startLocation.x) && PlaybackPolicy.dismissSwipe(start: event.startLocation.x, width: width,
                     dx: event.translation.width, dy: event.translation.height) { close() }
             })
+            .overlay(alignment: .top) {
+                HStack {
+                    Image(systemName: device.value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    SystemVolumeControl(control: device.control).frame(width: 180, height: 36)
+                    Text("\(Int((device.value * 100).rounded()))%").font(.caption.monospacedDigit())
+                }.padding(.horizontal, 12).background(.regularMaterial, in: Capsule())
+                    .offset(y: 58).opacity(device.showing ? 1 : 0)
+                    .allowsHitTesting(device.showing).accessibilityHidden(!device.showing)
+            }
             .overlay {
                 if !levelText.isEmpty {
                     Label(levelText, systemImage: "sun.max.fill").padding().background(.thinMaterial, in: Capsule())
@@ -334,7 +390,6 @@ private struct CompatibilityPlayer: View {
     @AppStorage("doubleTapSeek") private var taps = true
     @AppStorage("showSkip") private var showSkip = true
     @Environment(\.showVideos) private var showVideos
-    @State private var volumeNotice = ""
     @State private var seekUntil = Date.distantPast
     @Environment(\.scenePhase) private var phase
     @State private var player = VLCMediaPlayer()
@@ -372,13 +427,9 @@ private struct CompatibilityPlayer: View {
                         else if playing { player.pause() } else { player.play() }
                     }
                     .onTapGesture { visible.toggle() }
-                    .modifier(PlayerSwipes(width: proxy.size.width, level: { Float(player.audio?.volume ?? 100) / 100 },
-                        change: { value in
-                            guard let audio = player.audio else { return }
-                            audio.isMuted = false
-                            audio.volume = Int32(value * 100)
-                            volumeNotice = "Volume \(Int(value * 100))%"
-                        }, close: close))
+                    .modifier(PlayerSwipes(width: proxy.size.width, unmute: {
+                        if let audio = player.audio, audio.isMuted { audio.isMuted = false }
+                    }, close: close))
             }.ignoresSafeArea()
             if visible || failed || ended {
                 VStack {
@@ -411,13 +462,6 @@ private struct CompatibilityPlayer: View {
                         Text(VideoTiming.label(duration))
                     }.font(.caption.monospacedDigit())
                 }.padding().foregroundStyle(.white)
-            }
-            if !volumeNotice.isEmpty {
-                Text(volumeNotice).padding(12).background(.thinMaterial, in: Capsule()).allowsHitTesting(false)
-                    .task(id: volumeNotice) {
-                        try? await Task.sleep(for: .milliseconds(800))
-                        if !Task.isCancelled { volumeNotice = "" }
-                    }
             }
         }
         .statusBarHidden(true)
@@ -497,18 +541,7 @@ private struct QueueTray: View {
                     Button("Hide videos", systemImage: "chevron.down", action: dismiss)
                         .labelStyle(.iconOnly).frame(width: 44, height: 34)
                 }.padding(.horizontal, 18)
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 14) {
-                            ForEach(queue.urls, id: \.self) { url in
-                                Button { select(url) } label: {
-                                    QueueCard(queue: queue, url: url, playing: url == current)
-                                }.buttonStyle(.plain).id(url)
-                            }
-                        }.padding(.horizontal, 18)
-                    }.scrollIndicators(.hidden)
-                    .onAppear { proxy.scrollTo(current, anchor: .center) }
-                }.frame(height: 134)
+                VideoStrip(queue: queue, current: current, details: false, select: select)
             }.padding(.vertical, 10)
                 .background(Cinema.panel.opacity(0.97), in: RoundedRectangle(cornerRadius: 22))
                 .padding(.horizontal, 10).padding(.bottom, 6)
@@ -519,10 +552,33 @@ private struct QueueTray: View {
     }
 }
 
+struct VideoStrip: View {
+    let queue: PlayQueue
+    let current: URL
+    let details: Bool
+    let select: (URL) -> Void
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 14) {
+                    ForEach(queue.urls, id: \.self) { url in
+                        Button { select(url) } label: {
+                            QueueCard(queue: queue, url: url, playing: url == current, details: details)
+                        }.buttonStyle(.plain).id(url)
+                    }
+                }.padding(.horizontal, details ? 3 : 18)
+            }.scrollIndicators(.hidden)
+                .onAppear { proxy.scrollTo(current, anchor: .center) }
+                .onChange(of: current) { _, next in proxy.scrollTo(next, anchor: .center) }
+        }.frame(height: 134)
+    }
+}
+
 private struct QueueCard: View {
     let queue: PlayQueue
     let url: URL
     let playing: Bool
+    let details: Bool
     @State private var image: CGImage?
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -531,7 +587,7 @@ private struct QueueCard: View {
                 if let image { Image(decorative: image, scale: 1).resizable().scaledToFill() }
                 else { Image(systemName: "film").font(.title) }
                 if playing {
-                    Label("Now playing", systemImage: "play.fill").font(.caption.bold())
+                    Label(details ? "Selected" : "Now playing", systemImage: details ? "checkmark" : "play.fill").font(.caption.bold())
                         .padding(7).background(.black.opacity(0.82), in: Capsule())
                 }
             }.frame(width: 156, height: 88).clipShape(RoundedRectangle(cornerRadius: 12))
@@ -539,12 +595,20 @@ private struct QueueCard: View {
             Text(queue.titles[url] ?? url.lastPathComponent).font(.caption.bold()).lineLimit(2, reservesSpace: true)
         }.foregroundStyle(playing ? Cinema.gold : .white).frame(width: 156)
             .task(id: url) {
-                let source = queue.artwork[url] ?? url
+                let source = queue.poster?(url) ?? queue.artwork[url] ?? url
                 if let entry = queue.entries[url], let root = queue.directoryRoot {
                     image = await Stills.shared.savedImage(entry, root: root)
                 } else if source.isFileURL {
                     image = await Stills.shared.cachedLocal(source)
                 }
+                guard image == nil, details, !Task.isCancelled else { return }
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                let generated: CGImage?
+                if let make = queue.makePreview { generated = await make(url) }
+                else if url.isFileURL && source == url {
+                    generated = await Stills.shared.frame(url)
+                } else { return }
+                if !Task.isCancelled { image = generated }
             }
     }
 }

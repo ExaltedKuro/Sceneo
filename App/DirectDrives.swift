@@ -300,7 +300,7 @@ struct DirectDriveView: View {
         } message: { Text(error) }
         .fullScreenCover(item: $video) { entry in
             if let drive {
-                DirectDriveMovie(entry: entry, entries: entries, drive: drive, provider: provider)
+                DirectDriveMovie(entry: entry, entries: entries, drive: drive, provider: provider, sessionID: sessionID)
             }
         }
         .onDisappear { if video == nil { close() } }
@@ -406,6 +406,7 @@ private struct DirectDriveMovie: View {
     let entries: [DriveEntry]
     let drive: any AccountDrive
     let provider: CloudProvider
+    let sessionID: UUID
     @State private var selected: PlayItem?
     @Environment(\.dismiss) private var dismiss
 
@@ -418,14 +419,28 @@ private struct DirectDriveMovie: View {
         return PlayItem(movie: movie, library: library, url: stream.playbackURL, stream: stream)
     }
 
+    private var queue: PlayQueue {
+        let files = entries.filter { !$0.folder && $0.bytes > 0 && NetworkBrowser.isVideo($0.url) }
+        let lookup = Dictionary(files.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
+        var queue = PlayQueue(files.map(\.url)) { url in
+            guard let file = lookup[url] else { throw NetworkProblem.changed }
+            return try make(file)
+        }
+        queue.poster = { lookup[$0]?.poster(sessionID).artwork }
+        queue.makePreview = { url in
+            guard let file = lookup[url] else { return nil }
+            let source = NetworkStream(url: file.url, length: file.bytes, revision: nil) { range in
+                try await drive.read(file, range)
+            }
+            return await Stills.shared.frame(file.url, stream: source, cloud: file.poster(sessionID))
+        }
+        return queue
+    }
+
     var body: some View {
         NavigationStack {
             Group {
                 if let selected {
-                    let queue = PlayQueue(entries.filter { !$0.folder && $0.bytes > 0 && NetworkBrowser.isVideo($0.url) }.map(\.url)) { url in
-                        guard let file = entries.first(where: { $0.url == url }) else { throw NetworkProblem.changed }
-                        return try make(file)
-                    }
                     Details(id: selected.movie.id, stream: selected.stream, temporary: true, sourceLabel: provider.rawValue, queue: queue)
                         .environmentObject(selected.library)
                 } else { Text("Preparing video…") }

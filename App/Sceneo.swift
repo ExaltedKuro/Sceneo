@@ -538,6 +538,39 @@ struct Details: View {
     var external: URL? = nil
     var sourceLabel: String? = nil
     var queue: PlayQueue? = nil
+    @EnvironmentObject private var library: Library
+    @State private var replacement: PlayItem?
+    @State private var deviceQueue: PlayQueue?
+
+    var body: some View {
+        let activeStream = replacement?.stream ?? stream
+        let file = external == nil ? nil : (replacement?.url ?? external)
+        let current = replacement?.movie.id ?? id
+        VideoDetails(id: current, stream: activeStream, temporary: temporary, external: file,
+                     sourceLabel: sourceLabel, queue: queue ?? deviceQueue, change: { replacement = $0 })
+            .environmentObject(replacement?.library ?? library)
+            .id(current)
+            .task(id: library.revision) {
+                guard stream == nil && external == nil && queue == nil else { return }
+                let sorted = await GridOrder.make(library.movies.map { GridLabel(title: $0.title, folder: false) })
+                guard !Task.isCancelled, sorted.rows.count == library.movies.count else { return }
+                deviceQueue = PlayQueue.device(library, order: sorted.rows.map(\.index))
+            }
+    }
+}
+
+private struct VideoDetails: View {
+    let id: String
+    let stream: NetworkStream?
+    let temporary: Bool
+    let external: URL?
+    let sourceLabel: String?
+    let queue: PlayQueue?
+    let change: (PlayItem) -> Void
+    @State private var selectedURL: URL?
+    @State private var selectionFailed = false
+    @State private var trayFrame = CGRect.zero
+    @State private var viewport: CGFloat = 720
     @State private var token = UUID()
     @State private var playing = false
     @Environment(\.dismiss) var dismiss
@@ -610,6 +643,35 @@ struct Details: View {
             }
     }
 
+    private func videoRow(_ queue: PlayQueue, current: URL) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("More videos").font(.headline)
+                if selectedURL != nil { ProgressView().controlSize(.small) }
+                Spacer()
+                if let i = queue.urls.firstIndex(of: current) {
+                    Text("\(i + 1) of \(queue.urls.count)").font(.caption.monospacedDigit()).foregroundStyle(Cinema.gold)
+                }
+            }
+            VideoStrip(queue: queue, current: current, details: true) { url in
+                if url != current { selectedURL = url }
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(token)) } action: { trayFrame = $0 }
+        .task(id: selectedURL) {
+            guard let target = selectedURL else { return }
+            do {
+                let next = try await queue.load(target)
+                guard !Task.isCancelled, !playing, target == selectedURL else { return }
+                preview.stop(token)
+                change(next)
+            } catch {
+                if !Task.isCancelled { selectionFailed = true; selectedURL = nil }
+            }
+        }
+        .alert("Couldn’t open this video", isPresented: $selectionFailed) { Button("OK") {} }
+    }
+
     private func action(_ title: String, _ symbol: String, selected: Bool = false,
                         run: @escaping () -> Void) -> some View {
         Button(action: run) {
@@ -649,6 +711,7 @@ struct Details: View {
             }
             Button {
                 preview.stop()
+                selectedURL = nil
                 playing = true
             } label: {
                 HStack(spacing: 10) {
@@ -716,6 +779,10 @@ struct Details: View {
                             .font(.subheadline).foregroundStyle(Cinema.silver)
                     }
                     playbackAction(movie)
+                    if let queue, queue.urls.count > 1 {
+                        videoRow(queue, current: stream?.source ?? url)
+                            .padding(.top, min(280, max(108, viewport * 0.30)))
+                    }
                     MediaFacts(title: movie.title, url: url, stream: stream)
                     if let stream { OfflineAction(stream: stream) }
                     else if let external { CloudCopy(url: external) }
@@ -746,7 +813,9 @@ struct Details: View {
                 if let still { Image(decorative: still, scale: 1).resizable().scaledToFill().blur(radius: 40).opacity(0.23).allowsHitTesting(false) }
             }.clipped()
             .navigationBarTitleDisplayMode(.inline)
-            .swipeBack(enabled: !playing && !organizing) { dismiss() }
+            .coordinateSpace(name: token)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+            .swipeBack(enabled: !playing && !organizing, excluding: trayFrame) { dismiss() }
             .task(id: id) {
                 guard !opened else { return }
                 let source = PreviewMedia(url, stream: stream)

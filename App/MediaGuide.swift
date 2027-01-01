@@ -175,42 +175,58 @@ struct GuideBrowser: View {
     @EnvironmentObject private var library: Library
     @State private var groups: [GuideGroup]?
     @State private var selected: LibraryVideo?
-    var body: some View {
-        Group {
-            if let groups {
-                if groups.isEmpty {
-                    ContentUnavailableView(duplicates ? "No duplicates found" : "No episodes found", systemImage: "film.stack",
-                        description: Text(duplicates ? "Only on-device files are compared byte for byte." : "Use episode names such as Series S01E03."))
-                } else {
-                    List {
-                        if duplicates { Text("Identical copies match by file hash. Same-name network files are possible matches only. Nothing is deleted.").font(.caption) }
-                        ForEach(groups) { group in
-                            Section(group.title) {
-                                ForEach(group.rows) { video in
-                                    Button { selected = video } label: {
-                                        VStack(alignment: .leading) {
-                                            Text(video.title)
-                                            Text(video.source + " · " + (video.path?.parts.dropLast().joined(separator: "/") ?? String(video.id.suffix(12))))
-                                                .font(.caption).foregroundStyle(Cinema.silver)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else { ProgressView(duplicates ? "Comparing files…" : "Grouping episodes…") }
+
+    private func row(_ video: LibraryVideo) -> some View {
+        let path: String
+        if let indexed = video.path { path = indexed.parts.dropLast().joined(separator: "/") }
+        else { path = String(video.id.suffix(12)) }
+        let subtitle = video.source + " · " + path
+        return Button { selected = video } label: {
+            VStack(alignment: .leading) {
+                Text(video.title)
+                Text(subtitle).font(.caption).foregroundStyle(Cinema.silver)
+            }
         }
-        .navigationTitle(duplicates ? "Duplicates" : "TV shows")
-        .task {
+    }
+
+    private func results(_ data: [GuideGroup]) -> some View {
+        List {
             if duplicates {
-                let files = Dictionary(uniqueKeysWithValues: videos.compactMap { video in
-                    video.movie.map { (video.id, library.url($0)) }
-                })
-                groups = await GuideGroup.duplicates(videos, files: files)
-            } else { groups = await GuideGroup.seasons(videos) }
+                Text("Identical copies match by file hash. Same-name network files are possible matches only. Nothing is deleted.").font(.caption)
+            }
+            ForEach(data) { group in
+                Section { ForEach(group.rows) { video in row(video) } } header: { Text(group.title) }
+            }
         }
-        .sheet(item: $selected) { VideoDestination(video: $0) }
+    }
+
+    private func analyze() async {
+        if duplicates {
+            var files = [String: URL]()
+            for video in videos {
+                if let movie = video.movie { files[video.id] = library.url(movie) }
+            }
+            groups = await GuideGroup.duplicates(videos, files: files)
+        } else { groups = await GuideGroup.seasons(videos) }
+    }
+
+    @ViewBuilder private var content: some View {
+        if let groups {
+            if !groups.isEmpty { results(groups) }
+            else if duplicates {
+                ContentUnavailableView("No duplicates found", systemImage: "film.stack",
+                    description: Text("Only on-device files are compared byte for byte."))
+            } else {
+                ContentUnavailableView("No episodes found", systemImage: "film.stack",
+                    description: Text("Use episode names such as Series S01E03."))
+            }
+        } else { ProgressView(duplicates ? "Comparing files…" : "Grouping episodes…") }
+    }
+
+    var body: some View {
+        content.navigationTitle(duplicates ? "Duplicates" : "TV shows")
+            .task { await analyze() }
+            .sheet(item: $selected) { video in VideoDestination(video: video) }
     }
 }
 
@@ -293,5 +309,43 @@ struct HomeSelection {
         }
         selection.related = best.map(\.0)
         return selection
+    }
+}
+
+struct LibraryResults {
+    var folders = [LibraryHit]()
+    var videos = [LibraryHit]()
+    var cloud = [(CloudLink, IndexedPath)]()
+    var local = [Movie]()
+
+    static func search(_ query: String, movies: [Movie], hits: [LibraryHit], shares: [SharedFolder],
+                       links: [CloudLink], rows: [UUID: [IndexedPath]], labels: [String: String]) async -> LibraryResults {
+        let terms = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        func matches(_ name: String) -> Bool {
+            terms.allSatisfy { name.localizedStandardContains($0) }
+        }
+        var result = LibraryResults()
+        result.folders = shares.filter { matches($0.title) }.map {
+            LibraryHit(share: $0, entry: NetworkEntry(url: $0.root, folder: true))
+        }
+        if terms.isEmpty { result.local = movies; return result }
+        let visible = Set(shares.map(\.id))
+        for item in hits {
+            if Task.isCancelled { return LibraryResults() }
+            if visible.contains(item.share.id) && matches(item.entry.name) {
+                if item.entry.folder { result.folders.append(item) }
+                else { result.videos.append(item) }
+            }
+        }
+        for link in links {
+            for item in rows[link.id] ?? [] {
+                if Task.isCancelled { return LibraryResults() }
+                if matches(item.title) { result.cloud.append((link, item)) }
+            }
+        }
+        result.local = movies.filter {
+            !Task.isCancelled && matches([$0.title, $0.collection, $0.tags, labels[$0.id] ?? ""].joined(separator: " "))
+        }
+        return result
     }
 }

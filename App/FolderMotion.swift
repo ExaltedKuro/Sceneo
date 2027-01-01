@@ -91,8 +91,8 @@ private struct FolderFlight: View {
 }
 
 extension View {
-    func swipeBack(enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        modifier(SwipeBack(enabled: enabled, action: action))
+    func swipeBack(enabled: Bool = true, excluding: CGRect = .zero, action: @escaping () -> Void) -> some View {
+        modifier(SwipeBack(enabled: enabled, excluding: excluding, action: action))
     }
 
     @MainActor func folderStage(_ motion: FolderMotion, enabled: Bool, back: @escaping () -> Void) -> some View {
@@ -111,13 +111,14 @@ extension View {
 
 private struct SwipeBack: ViewModifier {
     let enabled: Bool
+    let excluding: CGRect
     let action: () -> Void
     @State private var width: CGFloat = 0
     func body(content: Content) -> some View {
         content.contentShape(Rectangle())
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .simultaneousGesture(DragGesture(minimumDistance: 22).onEnded { event in
-                if enabled && PlaybackPolicy.backSwipe(start: event.startLocation.x, width: width,
+                if enabled && !excluding.contains(event.startLocation) && PlaybackPolicy.backSwipe(start: event.startLocation.x, width: width,
                     dx: event.translation.width, dy: event.translation.height) { action() }
             })
     }

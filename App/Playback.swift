@@ -417,13 +417,10 @@ struct FullPlayer: View {
                     else { toggle(); visible = true }
                 }
                 .onTapGesture { visible.toggle(); interaction = Date() }
-                .modifier(PlayerSwipes(width: proxy.size.width, level: { session.muted ? 0 : session.level },
-                    change: { value in
-                        if session.muted { session.toggleMute() }
-                        session.setLevel(value)
-                        notice = "Volume \(Int(value * 100))%"
-                        interaction = Date()
-                    }, close: close))
+                .modifier(PlayerSwipes(width: proxy.size.width, unmute: {
+                    if session.muted { session.toggleMute() }
+                    interaction = Date()
+                }, close: close))
         }
     }
 
@@ -667,7 +664,7 @@ struct FullPlayer: View {
         .sheet(isPresented: $audioOptions) {
             NavigationStack {
                 Form {
-                    Section("Player volume") {
+                    Section("Player level · separate from phone volume") {
                         Toggle("Mute", isOn: Binding(get: { session.muted }, set: {
                             if $0 != session.muted { session.toggleMute() }
                         }))

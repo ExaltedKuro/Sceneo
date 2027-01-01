@@ -567,7 +567,7 @@ struct CloudBrowser: View {
 
     private var nextQueue: PlayQueue? {
         guard let access, selection.folder else { return nil }
-        return PlayQueue(entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }.map(\.url)) { url in
+        var queue = PlayQueue(entries.filter { !$0.folder && NetworkBrowser.isVideo($0.url) }.map(\.url)) { url in
             let key = try await Task.detached { try access.prepare(url) }.value
             let library = Library(memory: link == nil, cloud: link)
             let movie = try library.networkMovie(id: key, title: url.lastPathComponent)
@@ -578,6 +578,20 @@ struct CloudBrowser: View {
             }
             return PlayItem(movie: movie, library: library, url: url)
         }
+        let revisions = Dictionary(entries.map { ($0.url, $0.revision) }, uniquingKeysWith: { a, _ in a })
+        let scope = link?.id ?? sessionID
+        queue.poster = { url in
+            let parts = Array(url.standardizedFileURL.pathComponents.dropFirst(access.root.standardizedFileURL.pathComponents.count))
+            return IndexedPath(source: scope, parts: parts, folder: false, revision: revisions[url] ?? "").artwork
+        }
+        queue.makePreview = { url in
+            let parts = Array(url.standardizedFileURL.pathComponents.dropFirst(access.root.standardizedFileURL.pathComponents.count))
+            let row = IndexedPath(source: scope, parts: parts, folder: false, revision: revisions[url] ?? "")
+            guard await Task.detached(priority: .utility, operation: { access.resident(url) }).value,
+                  !Task.isCancelled else { return nil }
+            return await Stills.shared.frame(url, cloud: row)
+        }
+        return queue
     }
 
     private func present(_ url: URL, key: String, saved: CloudLink?) throws {

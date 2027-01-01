@@ -527,6 +527,10 @@ struct NetworkBrowser: View {
         }
         queue.directoryRoot = connection.root
         queue.entries = Dictionary(files.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        let metadata = queue.entries
+        queue.makePreview = { url in
+            await Stills.shared.frame(url, connection: connection, revision: metadata[url]?.revision ?? "")
+        }
         return queue
     }
 

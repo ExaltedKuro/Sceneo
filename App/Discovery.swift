@@ -875,24 +875,20 @@ struct LibrarySearch: View {
     @State private var cloudTarget: CloudSelection?
     let open: (SharedFolder, [URL]) -> Void
 
-    private func matches(_ name: String, _ terms: [Substring]) -> Bool {
-        terms.allSatisfy { name.localizedStandardContains(String($0)) }
-    }
+    @State private var results = LibraryResults()
+    @State private var searching = false
 
     var body: some View {
         let terms = query.split(whereSeparator: { $0.isWhitespace })
-        let roots = shares.items.filter { matches($0.title, terms) }.map {
-            LibraryHit(share: $0, entry: NetworkEntry(url: $0.root, folder: true))
-        }
-        let remote = terms.isEmpty ? [] : index.hits.filter { matches($0.entry.name, terms) }
-        let matchesCloud = cloud.links.flatMap { link in
-            (index.rows[link.id] ?? []).filter { !terms.isEmpty && matches($0.title, terms) }.map { (link, $0) }
-        }
-        let folders = roots + remote.filter { $0.entry.folder }
-        let local = library.movies.filter { matches([$0.title, $0.collection, $0.tags, vision.words[$0.id] ?? ""].joined(separator: " "), terms) }
-        let videos = remote.filter { !$0.entry.folder }
+        let key = [String(index.revision), String(library.revision), String(vision.revision), query,
+                   String(shares.items.hashValue), String(cloud.links.hashValue)]
+        let folders = results.folders
+        let local = results.local
+        let matchesCloud = results.cloud
+        let videos = results.videos
         List {
             CloudLinks(filter: query)
+            if searching { ProgressView() }
             if !matchesCloud.isEmpty {
                 Section("In cloud folders") {
                     ForEach(matchesCloud, id: \.1.id) { link, row in
@@ -931,13 +927,26 @@ struct LibrarySearch: View {
                 }
             }
             if !videos.isEmpty { Section("Network videos") { remoteRows(videos) } }
-            if matchesCloud.isEmpty && folders.isEmpty && local.isEmpty && videos.isEmpty && !index.running && !cloud.links.contains(where: { query.isEmpty || ($0.title + " " + $0.provider.rawValue).localizedStandardContains(query) }) {
+            if !searching && matchesCloud.isEmpty && folders.isEmpty && local.isEmpty && videos.isEmpty && !index.running && !cloud.links.contains(where: { query.isEmpty || ($0.title + " " + $0.provider.rawValue).localizedStandardContains(query) }) {
                 ContentUnavailableView.search(text: query)
             }
         }
         .scrollContentBackground(.hidden)
         .background { NightBackdrop() }
         .searchable(text: $query, prompt: "Videos, folders, collections or tags")
+        .task(id: key) {
+            searching = true
+            if !terms.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
+            }
+            let found = await LibraryResults.search(query, movies: library.movies, hits: index.hits,
+                shares: shares.items, links: cloud.links, rows: index.rows, labels: vision.words)
+            guard !Task.isCancelled else { return }
+            results = found
+            searching = false
+        }
+        .onChange(of: shares.items) { _, _ in results = LibraryResults() }
+        .onChange(of: cloud.links) { _, _ in results = LibraryResults() }
         .task(id: terms.isEmpty) {
             if !terms.isEmpty { index.scan(shares) }
         }
@@ -975,7 +984,7 @@ struct ViewingSettings: View {
     @AppStorage("doubleTapSeek") private var taps = true
     @AppStorage("swipeDismiss") private var swipeDismiss = true
     @AppStorage("swipeVolume") private var swipes = true
-    @AppStorage("brightnessGesture") private var brightness = true
+    @AppStorage("brightnessGesture") private var brightness = false
     @AppStorage("showSkip") private var showSkip = true
     @AppStorage("frameControls") private var frameControls = true
     @AppStorage("seekEffects") private var seekEffects = true
@@ -995,7 +1004,7 @@ struct ViewingSettings: View {
             Toggle("Animate native skips", isOn: $seekEffects)
             Toggle("Left of center · swipe for brightness", isOn: $brightness)
             Text("Swipe up in the center or on the right to browse videos in order. Swipe down on the tray to hide it.").font(.caption)
-            Toggle("Left side · swipe for volume", isOn: $swipes)
+            Toggle("Left side · swipe for phone volume", isOn: $swipes)
             Toggle("Right side · swipe down to close", isOn: $swipeDismiss)
             Picker("Hide controls", selection: $delay) {
                 Text("Manually").tag(0)
