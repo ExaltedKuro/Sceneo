@@ -774,6 +774,8 @@ struct AllVideos: View {
     @ObservedObject private var vision = VisualIndex.shared
     @State private var rows = [LibraryVideo]()
     @State private var playingList = false
+    @State private var showGuide = false
+    @State private var duplicates = false
     @State private var loading = true
     @AppStorage("smartRules") private var encoded = Data()
 
@@ -784,8 +786,8 @@ struct AllVideos: View {
             Picker("On-device status", selection: $state) {
                 ForEach(["Any status", "Favorites", "Watchlist", "Unwatched", "In progress"], id: \.self) { Text($0) }
             }
-            NavigationLink("TV shows by season") { GuideBrowser(videos: rows, duplicates: false) }
-            NavigationLink("Find duplicates") { GuideBrowser(videos: rows, duplicates: true) }
+            Button("TV shows by season") { duplicates = false; showGuide = true }
+            Button("Find duplicates") { duplicates = true; showGuide = true }
             Button("Play filtered videos in order", systemImage: "play.fill") { playingList = true }
                 .disabled(rows.isEmpty || loading)
             Button("Save smart collection") { name = ""; naming = true }
@@ -858,8 +860,74 @@ struct AllVideos: View {
         .onChange(of: shares.items) { _, _ in rows = [] }
         .onChange(of: cloud.links) { _, _ in rows = [] }
         .sheet(item: $selected) { VideoDestination(video: $0) }
+        .navigationDestination(isPresented: $showGuide) { GuideBrowser(videos: rows, duplicates: duplicates) }
         .fullScreenCover(isPresented: $playingList) {
             PlaylistScreen(videos: rows, presented: $playingList)
+        }
+    }
+}
+
+struct SearchThumbnail: View {
+    enum Source {
+        case local(URL)
+        case network(LibraryHit)
+        case cloud(CloudLink, IndexedPath)
+
+        var key: String {
+            switch self {
+            case .local(let url): return url.absoluteString
+            case .network(let hit): return hit.id + "|" + hit.entry.revision
+            case .cloud(_, let row): return row.id + "|" + row.revision
+            }
+        }
+    }
+
+    let source: Source
+    @EnvironmentObject private var index: MediaIndex
+    @Environment(\.previewRevision) private var refresh
+    @State private var image: CGImage?
+    @State private var loadedKey = ""
+
+    var body: some View {
+        let key = source.key
+        Dusk().overlay {
+            if loadedKey == key, let image {
+                Image(decorative: image, scale: 1).resizable().scaledToFill()
+            } else {
+                Image(systemName: "film").font(.title2).foregroundStyle(Cinema.lilac)
+            }
+        }
+        .frame(width: 112, height: 63)
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .accessibilityHidden(true)
+        .task(id: [key, String(refresh), String(index.running)]) {
+            guard loadedKey != key || image == nil else { return }
+            let still = await Self.load(source, index: index)
+            guard !Task.isCancelled else { return }
+            loadedKey = key
+            image = still
+        }
+    }
+
+    static func load(_ source: Source, index: MediaIndex) async -> CGImage? {
+        let cache = Stills.shared
+        switch source {
+        case .local(let url):
+            return await cache.frame(url)
+        case .network(let hit):
+            if let saved = await cache.savedImage(hit.entry, root: hit.share.root) { return saved }
+            guard let server = index.server(hit.share.id) else { return nil }
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return nil }
+            return await cache.frame(hit.entry.url, connection: server, revision: hit.entry.revision)
+        case .cloud(let link, let row):
+            if let saved = await cache.cachedLocal(row.artwork) { return saved }
+            // Use the resident-file check so searching never requests a cloud download.
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return nil }
+            guard let access = await Task.detached(priority: .utility, operation: {
+                try? CloudAccess.restore(link).0
+            }).value, !Task.isCancelled else { return nil }
+            _ = await MediaIndex.filePreview(row, access: access)
+            return await cache.cachedLocal(row.artwork)
         }
     }
 }
@@ -887,13 +955,20 @@ struct LibrarySearch: View {
         let matchesCloud = results.cloud
         let videos = results.videos
         List {
-            CloudLinks(filter: query)
+            CloudLinks(filter: query, showPreviews: true)
             if searching { ProgressView() }
             if !matchesCloud.isEmpty {
                 Section("In cloud folders") {
                     ForEach(matchesCloud, id: \.1.id) { link, row in
                         Button { cloudTarget = CloudSelection(link, target: row) } label: {
-                            Label(row.title + " · " + link.title, systemImage: row.folder ? "folder" : "play.rectangle")
+                            HStack(spacing: 12) {
+                                if row.folder { Image(systemName: "folder.fill") }
+                                else { SearchThumbnail(source: .cloud(link, row)) }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(row.title).foregroundStyle(.primary).lineLimit(2)
+                                    Text(link.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
                         }
                     }
                 }
@@ -919,7 +994,7 @@ struct LibrarySearch: View {
                     ForEach(local) { movie in
                         NavigationLink { Details(id: movie.id) } label: {
                             HStack {
-                                Artwork(url: library.url(movie)).frame(width: 88, height: 50).clipShape(RoundedRectangle(cornerRadius: 8))
+                                SearchThumbnail(source: .local(library.url(movie)))
                                 Text(movie.title)
                             }
                         }
@@ -961,7 +1036,8 @@ struct LibrarySearch: View {
         ForEach(rows) { hit in
             Button { selected = hit } label: {
                 HStack {
-                    Image(systemName: hit.entry.folder ? "folder.fill" : "play.rectangle.fill")
+                    if hit.entry.folder { Image(systemName: "folder.fill") }
+                    else { SearchThumbnail(source: .network(hit)) }
                     VStack(alignment: .leading) {
                         Text(hit.entry.url == hit.share.root ? hit.share.title : hit.entry.name).foregroundStyle(.primary)
                         Text(hit.share.title + " · " + hit.entry.url.deletingLastPathComponent().path)

@@ -194,6 +194,13 @@ import AVFoundation
                               await Stills().savedImage(hit.entry, root: server.root) != nil else {
                             errors.append(stage); continue
                         }
+                        stage = "SMB search result thumbnails"
+                        let results = await LibraryResults.search(hit.entry.name, movies: [], hits: restoredIndex.hits,
+                            shares: store.items, links: [], rows: restoredIndex.rows, labels: [:])
+                        guard let match = results.videos.first(where: { $0.entry.url == url }),
+                              await SearchThumbnail.load(.network(match), index: MediaIndex()) != nil else {
+                            errors.append(stage); continue
+                        }
                         stage = "SMB midpoint artwork"
                         guard await Stills.shared.frame(url, connection: server) != nil else { errors.append(stage); continue }
                         stage = "SMB muted preview"

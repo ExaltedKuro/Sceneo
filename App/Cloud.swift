@@ -234,6 +234,7 @@ struct CloudLinks: View {
     @State private var selection: CloudSelection?
     @State private var removing: CloudLink?
     var filter = ""
+    var showPreviews = false
 
     var body: some View {
         let links = cloud.links.filter { filter.isEmpty || ($0.title + " " + $0.provider.rawValue).localizedStandardContains(filter) }
@@ -242,7 +243,11 @@ struct CloudLinks: View {
                 ForEach(links) { link in
                     Button { selection = CloudSelection(link) } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: link.folder ? "folder.fill" : "doc.fill").foregroundStyle(Cinema.lilac)
+                            if showPreviews && !link.folder {
+                                SearchThumbnail(source: .cloud(link, IndexedPath(source: link.id, parts: [], folder: false, revision: "")))
+                            } else {
+                                Image(systemName: link.folder ? "folder.fill" : "doc.fill").foregroundStyle(Cinema.lilac)
+                            }
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(link.title).font(.headline).lineLimit(2)
                                 Text(link.provider.rawValue).font(.caption).foregroundStyle(Cinema.silver)
