@@ -102,6 +102,29 @@ struct PlayerSwipes: ViewModifier {
     }
 }
 
+struct FullscreenOrientation: ViewModifier {
+    @AppStorage("landscapePlayback") private var landscape = true
+
+    func body(content: Content) -> some View {
+        if landscape && UIDevice.current.userInterfaceIdiom == .phone {
+            GeometryReader { proxy in
+                // If the system keeps portrait geometry, lay out the entire
+                // player sideways, including its captions and gesture surfaces.
+                let size = proxy.size
+                let sideways = size.height > size.width
+                content
+                    .frame(width: max(size.width, size.height), height: min(size.width, size.height))
+                    .rotationEffect(.degrees(sideways ? 90 : 0))
+                    .position(x: size.width / 2, y: size.height / 2)
+            }
+            .background(Color.black.ignoresSafeArea())
+            .background(PlayerOrientation(enabled: true))
+        } else {
+            content
+        }
+    }
+}
+
 struct Screening: View {
     @State var item: PlayItem
     let queue: PlayQueue?
@@ -150,6 +173,7 @@ struct Screening: View {
             } catch { if !Task.isCancelled { advancing = false; failed = true } }
         }
         .alert("The next video is unavailable.", isPresented: $failed) { Button("OK") {} }
+        .modifier(FullscreenOrientation())
     }
 }
 
@@ -224,7 +248,6 @@ private struct CompatibilityPlayer: View {
     @State private var started = false
     @State private var ended = false
     @State private var failed = false
-    @AppStorage("landscapePlayback") private var landscape = true
 
     private func checkpoint() {
         guard started, duration > 0, !UserDefaults.standard.bool(forKey: "privatePlayback") else { return }
@@ -291,7 +314,6 @@ private struct CompatibilityPlayer: View {
                     }
             }
         }
-        .background(PlayerOrientation(enabled: landscape))
         .statusBarHidden(true)
         .task {
             do {

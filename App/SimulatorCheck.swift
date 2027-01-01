@@ -8,6 +8,29 @@ import UniformTypeIdentifiers
 import Foundation
 
 @MainActor enum SimulatorCheck {
+    private static func checkOrientation() async throws -> Bool {
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow else {
+            return false
+        }
+        let anchor = PlayerOrientation.Anchor()
+        anchor.enabled = true
+        window.addSubview(anchor)
+        defer { anchor.restore(); anchor.removeFromSuperview() }
+        guard UIDevice.current.userInterfaceIdiom == .phone else {
+            return PlaybackOrientationDelegate.playerWindow == nil
+        }
+        guard PlaybackOrientationDelegate.playerWindow === window,
+              UIApplication.shared.supportedInterfaceOrientations(for: window) == .landscape else { return false }
+        try await Task.sleep(for: .milliseconds(750))
+        anchor.restore()
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(100))
+            if window.bounds.height > window.bounds.width,
+               UIApplication.shared.supportedInterfaceOrientations(for: window).contains(.portrait) { return true }
+        }
+        return false
+    }
+
     // The hosted simulator has only the test movies and its disposable share.
     // Render the same SwiftUI rail as the gallery at fractional positions in both directions.
     private static func captureIndex() {
@@ -134,6 +157,8 @@ import Foundation
         do {
             await capture("Welcome")
             captureIndex()
+            stage = "iPhone landscape playback and portrait restoration"
+            guard try await checkOrientation() else { return }
             stage = "Files bookmarks, browsing, movie resume and removal"
             guard let cloudFixture = Bundle.main.url(forResource: "playback", withExtension: "mp4"),
                   try await checkCloud(cloudFixture) else { return }

@@ -175,6 +175,7 @@ import UniformTypeIdentifiers
 }
 
 @main struct SceneoApp: App {
+    @UIApplicationDelegateAdaptor(PlaybackOrientationDelegate.self) private var orientationDelegate
     @StateObject private var cloud = CloudStore()
     @StateObject private var saved = SavedTitles()
     @StateObject private var index = MediaIndex()

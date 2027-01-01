@@ -928,7 +928,7 @@ struct ViewingSettings: View {
 
     var body: some View {
         Section("Video player") {
-            Toggle("Landscape on iPhone", isOn: $landscape)
+            Toggle("Lock fullscreen video to landscape on iPhone", isOn: $landscape)
             Toggle("Fill screen (crop edges)", isOn: $fill)
             Toggle("Double-tap to skip or pause", isOn: $taps)
             Toggle("Left side · swipe for volume", isOn: $swipes)

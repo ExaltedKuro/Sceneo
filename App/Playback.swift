@@ -341,7 +341,6 @@ struct FullPlayer: View {
     @AppStorage("screenLock") private var screenLock = false
 
     @AppStorage("fillScreen") private var fill = true
-    @AppStorage("landscapePlayback") private var landscape = true
     @AppStorage("doubleTapSeek") private var doubleTap = true
     @AppStorage("hideDelay") private var hideDelay = 4
     @State private var visible = true
@@ -565,7 +564,6 @@ struct FullPlayer: View {
                 }
             }
         }
-        .background(PlayerOrientation(enabled: landscape))
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onChange(of: session.seekFailed) { _, failed in
@@ -671,31 +669,68 @@ struct FullPlayer: View {
     }
 }
 
+// Scope orientation to the fullscreen presentation, not a particular decoder.
+@MainActor final class PlaybackOrientationDelegate: NSObject, UIApplicationDelegate {
+    static weak var playerWindow: UIWindow?
+    static var owner: UUID?
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return .all }
+        if let player = Self.playerWindow, window == nil || window === player { return .landscape }
+        return .allButUpsideDown
+    }
+
+    static func request(_ mask: UIInterfaceOrientationMask, in window: UIWindow) {
+        var controller = window.rootViewController
+        while let presented = controller?.presentedViewController { controller = presented }
+        window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        // The fullscreen view also handles a window that stays in portrait.
+        window.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+    }
+}
+
 struct PlayerOrientation: UIViewRepresentable {
     final class Anchor: UIView {
+        let token = UUID()
         var enabled = false
-        weak var scene: UIWindowScene?
-        var previous = UIInterfaceOrientationMask.portrait
+        weak var host: UIWindow?
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            guard enabled, scene == nil, let current = window?.windowScene,
-                  traitCollection.userInterfaceIdiom == .phone else { return }
-            scene = current
-            previous = current.interfaceOrientation.isLandscape ? .landscape : .portrait
+            activate()
+        }
+
+        func activate() {
+            guard enabled, let window, traitCollection.userInterfaceIdiom == .phone else { return }
+            host = window
+            PlaybackOrientationDelegate.owner = token
+            PlaybackOrientationDelegate.playerWindow = window
             DispatchQueue.main.async { [weak self] in
-                self?.scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
+                guard let self, PlaybackOrientationDelegate.owner == self.token, let host = self.host else { return }
+                PlaybackOrientationDelegate.request(.landscape, in: host)
+            }
+        }
+
+        func restore() {
+            guard PlaybackOrientationDelegate.owner == token else { return }
+            PlaybackOrientationDelegate.owner = nil
+            PlaybackOrientationDelegate.playerWindow = nil
+            guard let host else { return }
+            DispatchQueue.main.async { [weak host] in
+                guard let host, PlaybackOrientationDelegate.owner == nil else { return }
+                PlaybackOrientationDelegate.request(.portrait, in: host)
             }
         }
     }
+
     let enabled: Bool
-    func makeUIView(context: Context) -> Anchor {
-        let view = Anchor()
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+    func updateUIView(_ view: Anchor, context: Context) {
+        guard view.enabled != enabled else { return }
         view.enabled = enabled
-        return view
+        if enabled { view.activate() } else { view.restore() }
     }
-    func updateUIView(_ view: Anchor, context: Context) {}
-    static func dismantleUIView(_ view: Anchor, coordinator: ()) {
-        view.scene?.requestGeometryUpdate(.iOS(interfaceOrientations: view.previous)) { _ in }
-        view.scene = nil
-    }
+    static func dismantleUIView(_ view: Anchor, coordinator: ()) { view.restore() }
 }

@@ -96,10 +96,17 @@ import AVFoundation
                         url = file.url
                         stage = "SMB folder navigation cache"
                         let other = try NetworkConnection(address: address, kind: kind)
-                        guard server.recentListing(server.root) == rows,
-                              server.recentListing(folder.url)?.first == file,
-                              server.recentListing(folder.url, now: .now.advanced(by: .seconds(16))) == nil,
-                              other.recentListing(server.root) == nil else { errors.append(stage); continue }
+                        guard server.cachedListing(server.root)?.rows == rows,
+                              let snapshot = server.cachedListing(folder.url), snapshot.rows.first == file,
+                              !snapshot.needsRefresh(at: snapshot.requested),
+                              snapshot.needsRefresh(at: snapshot.requested.advanced(by: .seconds(3600))),
+                              other.cachedListing(server.root) == nil else { errors.append(stage); continue }
+                        stage = "SMB folder revalidation"
+                        let fresh = try await server.list(folder.url)
+                        guard let updated = server.cachedListing(folder.url),
+                              updated !== snapshot, updated.rows == fresh, updated.rows == snapshot.rows else {
+                            errors.append(stage); continue
+                        }
                         stage = "SMB saved session reuse"
                         let browser = MediaIndex()
                         browser.opened(share, server: server)

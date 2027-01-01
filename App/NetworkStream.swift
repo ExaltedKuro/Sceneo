@@ -91,19 +91,45 @@ final class OriginOnly: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 }
 
 final class NetworkConnection {
-    // Keep listings scoped to this authenticated connection. Scans and explicit
-    // refreshes always read the server and warm the same cache for navigation.
-    private final class Listing {
+    // A listing stays usable for this session. Its age only controls when to
+    // check the server again, never whether navigation has to wait.
+    final class Listing {
         let rows: [NetworkEntry]
-        let readAt = ContinuousClock.now
-        init(_ rows: [NetworkEntry]) { self.rows = rows }
-    }
-    private let listings = NSCache<NSURL, Listing>()
+        let requested: ContinuousClock.Instant
+        init(_ rows: [NetworkEntry], requested: ContinuousClock.Instant) {
+            self.rows = rows
+            self.requested = requested
+        }
 
-    func recentListing(_ url: URL, now: ContinuousClock.Instant = .now) -> [NetworkEntry]? {
-        guard let listing = listings.object(forKey: url as NSURL),
-              listing.readAt.duration(to: now) < .seconds(15) else { return nil }
-        return listing.rows
+        func needsRefresh(at now: ContinuousClock.Instant = .now) -> Bool {
+            requested.duration(to: now) >= .seconds(3)
+        }
+    }
+    // Keep recursive scans from evicting every folder the user just visited.
+    private let listings = NSCache<NSURL, Listing>()
+    private let visited = NSCache<NSURL, Listing>()
+    private let listingLock = NSLock()
+
+    func cachedListing(_ url: URL) -> Listing? {
+        listingLock.lock()
+        defer { listingLock.unlock() }
+        let key = url as NSURL
+        if let hit = visited.object(forKey: key) { return hit }
+        guard let hit = listings.object(forKey: key) else { return nil }
+        visited.setObject(hit, forKey: key, cost: max(1, hit.rows.count))
+        return hit
+    }
+
+    private func store(_ listing: Listing, for url: URL) {
+        listingLock.lock()
+        defer { listingLock.unlock() }
+        let key = url as NSURL
+        // A scan can finish after a newer explicit refresh.
+        let prior = visited.object(forKey: key)
+        if let latest = prior ?? listings.object(forKey: key), latest.requested > listing.requested { return }
+        let cost = max(1, listing.rows.count)
+        listings.setObject(listing, forKey: key, cost: cost)
+        if prior != nil { visited.setObject(listing, forKey: key, cost: cost) }
     }
 
     let root: URL
@@ -121,6 +147,8 @@ final class NetworkConnection {
         self.kind = kind
         listings.countLimit = 48
         listings.totalCostLimit = 20_000
+        visited.countLimit = 48
+        visited.totalCostLimit = 20_000
         let config = URLSessionConfiguration.ephemeral
         config.urlCredentialStorage = nil
         config.urlCache = nil
@@ -164,15 +192,11 @@ final class NetworkConnection {
 
     func list(_ url: URL) async throws -> [NetworkEntry] {
         try check(url)
-        do {
-            let rows = try await readDirectory(url)
-            try Task.checkCancellation()
-            listings.setObject(Listing(rows), forKey: url as NSURL, cost: max(1, rows.count))
-            return rows
-        } catch {
-            if !Task.isCancelled { listings.removeObject(forKey: url as NSURL) }
-            throw error
-        }
+        let started = ContinuousClock.now
+        let rows = try await readDirectory(url)
+        try Task.checkCancellation()
+        store(Listing(rows, requested: started), for: url)
+        return rows
     }
 
     private func readDirectory(_ url: URL) async throws -> [NetworkEntry] {

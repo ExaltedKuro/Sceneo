@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct NetworkBrowser: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     @EnvironmentObject private var preview: Preview
     @StateObject private var temporary = Library(memory: true)
     @EnvironmentObject private var index: MediaIndex
@@ -44,6 +45,7 @@ struct NetworkBrowser: View {
     @State private var operation: Task<Void, Never>?
     @State private var showProgress = false
     @State private var loadingSaved = false
+    @State private var staleFolder: URL?
     @State private var generation = UUID()
     @State private var ids = [URL: String]()
 
@@ -112,6 +114,12 @@ struct NetworkBrowser: View {
         let visible = search.isEmpty ? entries : (entries + nested).filter { $0.name.localizedStandardContains(search) }
         return VStack(spacing: 0) {
             PreviewBatchButton(extraServer: share == nil ? server : nil)
+            if let current = folders.last, staleFolder == current {
+                HStack {
+                    Text("Showing saved listing. Couldn’t check for changes.")
+                    Button("Retry") { browse(server, current) }
+                }.font(.caption).padding(.horizontal)
+            }
             if showingSearch {
                 HStack {
                     TextField("Search this folder and subfolders", text: $search).autocorrectionDisabled()
@@ -136,6 +144,10 @@ struct NetworkBrowser: View {
             }
         }
         .background { NightBackdrop() }
+        .task(id: canRefresh ? ObjectIdentifier(server) : nil) {
+            guard canRefresh, let directory = folders.last else { return }
+            await watchFolder(directory, on: server)
+        }
         .task(id: search.isEmpty) {
             nested = []
             searching = !search.isEmpty
@@ -348,8 +360,8 @@ struct NetworkBrowser: View {
                 let items: [NetworkEntry]
                 let directory = stack.last ?? server.root
                 do {
-                    if let cached = server.recentListing(directory) {
-                        items = cached
+                    if let cached = server.cachedListing(directory) {
+                        items = cached.rows
                     } else {
                         do { items = try await server.list(directory) }
                         catch {
@@ -396,20 +408,46 @@ struct NetworkBrowser: View {
 
     private func browse(_ server: NetworkConnection, _ url: URL, up: Bool = false) {
         // The Refresh menu passes the current URL and always bypasses the cache.
-        if url != folders.last, let cached = server.recentListing(url) {
+        if url != folders.last, let cached = server.cachedListing(url) {
             cancel()
             error = nil
-            showFolder(server, url, items: cached, up: up)
+            showFolder(server, url, items: cached.rows, up: up)
             return
         }
         perform {
-            let items = try await server.list(url)
+            let (live, items) = try await readFolder(url, on: server)
             try Task.checkCancellation()
-            showFolder(server, url, items: items, up: up)
+            adopt(live, replacing: server)
+            showFolder(live, url, items: items, up: up)
         }
     }
 
+    private func readFolder(_ url: URL, on server: NetworkConnection) async throws -> (NetworkConnection, [NetworkEntry]) {
+        do { return (server, try await server.list(url)) }
+        catch {
+            // Cached navigation can be the first use of a socket after sleep.
+            guard !Task.isCancelled, let share, share.kind == .smb,
+                  share.remembered || !share.needsLogin, shares.items.contains(share) else { throw error }
+            let login = await shares.login(share)
+            guard !share.needsLogin || login != nil else { throw error }
+            try Task.checkCancellation()
+            let live = try NetworkConnection(address: share.root.absoluteString, kind: .smb,
+                                             user: login?.user ?? "", password: login?.password ?? "")
+            try await live.connect(encrypted: share.encrypted)
+            try Task.checkCancellation()
+            return (live, try await live.list(url))
+        }
+    }
+
+    private func adopt(_ live: NetworkConnection, replacing previous: NetworkConnection) {
+        guard live !== previous, let share, shares.items.contains(share) else { return }
+        connection = live
+        index.opened(share, server: live)
+        if autoArtwork { index.refreshSMB(shares, ids: [share.id]) }
+    }
+
     private func showFolder(_ server: NetworkConnection, _ url: URL, items: [NetworkEntry], up: Bool) {
+        staleFolder = nil
         entries = items
         if url != folders.last {
             if up {
@@ -424,6 +462,39 @@ struct NetworkBrowser: View {
                 folders = path
             }
             if let share { onFolder(share, folders) }
+        }
+    }
+
+    private var canRefresh: Bool {
+        phase == .active && active == nil && operation == nil
+    }
+
+    // The gallery is keyed by folder. SwiftUI cancels this task on navigation,
+    // playback or backgrounding. Never disable the grid for a freshness check.
+    private func watchFolder(_ directory: URL, on server: NetworkConnection) async {
+        func stillVisible() -> Bool {
+            !Task.isCancelled && canRefresh && connection === server && folders.last == directory
+        }
+        while stillVisible() {
+            if !FullPlayback.isBusy {
+                do {
+                    let rows: [NetworkEntry]
+                    if let listing = server.cachedListing(directory), !listing.needsRefresh() {
+                        rows = listing.rows
+                    } else {
+                        let (live, updated) = try await readFolder(directory, on: server)
+                        guard stillVisible() else { return }
+                        adopt(live, replacing: server)
+                        rows = updated
+                    }
+                    staleFolder = nil
+                    if entries != rows { entries = rows }
+                } catch {
+                    guard stillVisible() else { return }
+                    staleFolder = directory
+                }
+            }
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
         }
     }
 
